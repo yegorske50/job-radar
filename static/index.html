@@ -58,7 +58,19 @@
   .snippet { font-size: 13.5px; grid-column: 1; }
   .chips { grid-column: 1; display: flex; gap: 6px; flex-wrap: wrap; }
   .chip { font-size: 12px; background: var(--chip); padding: 2px 8px; border-radius: 99px;
-          font-family: ui-monospace, Menlo, monospace; }
+          font-family: ui-monospace, Menlo, monospace; max-width: 100%; overflow: hidden;
+          text-overflow: ellipsis; white-space: nowrap; }
+  .lists { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .lists label { font-size: 13px; color: var(--muted); display: flex; flex-direction: column; gap: 4px; }
+  textarea { width: 100%; min-height: 170px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px;
+             background: var(--bg); color: var(--ink); font: 13px/1.5 ui-monospace, Menlo, monospace; resize: vertical; }
+  .builder-foot { display: flex; gap: 12px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+  .builder-foot select { width: auto; }
+  .hint { color: var(--muted); font-size: 13px; }
+  details { margin-top: 10px; font-size: 13px; }
+  details li { font-family: ui-monospace, Menlo, monospace; font-size: 12px; margin: 3px 0; word-break: break-word; }
+  #stopBtn { display: none; }
+  @media (max-width: 800px) { .lists { grid-template-columns: 1fr 1fr; } }
   .new { font-size: 11px; font-weight: 700; color: var(--new); border: 1px solid var(--new);
          border-radius: 4px; padding: 0 5px; margin-left: 6px; vertical-align: 2px; }
   .actions { grid-column: 2; grid-row: 1 / span 4; display: flex; flex-direction: column; gap: 6px; }
@@ -81,10 +93,29 @@
   </header>
 
   <section>
-    <h2>Searches</h2>
+    <h2>Search builder</h2>
+    <p class="hint">One item per line. Every role, location and site is combined into grouped
+      Google searches (one or two per site), so you never type searches by hand.</p>
+    <div class="lists">
+      <label>Roles<textarea id="bRoles"></textarea></label>
+      <label>Locations<textarea id="bLocations"></textarea></label>
+      <label>Sites<textarea id="bSites"></textarea></label>
+      <label>Exclude words<textarea id="bExcludes"></textarea></label>
+    </div>
+    <div class="builder-foot">
+      <select id="bWindow"></select>
+      <button id="bSave">Save lists</button>
+      <span class="hint" id="bInfo"></span>
+    </div>
+    <details><summary id="bCount">Generated searches</summary><ol id="bQueries"></ol></details>
+  </section>
+
+  <section>
+    <h2>Extra searches</h2>
+    <p class="hint">Optional. Any search the builder doesn't cover, typed exactly as you would in Google.</p>
     <div id="searches"></div>
     <form class="srow add" id="addForm">
-      <input type="text" id="newQuery" placeholder="e.g. developer bengaluru site:jobs.lever.co" required>
+      <input type="text" id="newQuery" placeholder='e.g. "site reliability" pune site:jobs.lever.co' required>
       <select id="newWindow"></select>
       <button type="submit">Add</button>
     </form>
@@ -93,6 +124,7 @@
   <section>
     <div class="run">
       <button id="runBtn">Run all searches</button>
+      <button id="stopBtn">Stop</button>
       <label class="force" title="Ignore recent results and call the search API again. Uses credits.">
         <input type="checkbox" id="force"> Force fresh search (uses credits)</label>
       <span id="summary">Not run yet.</span>
@@ -144,7 +176,7 @@ function showError(msg) { $("errors").textContent = msg; }
 
 // ---------- searches ----------
 async function loadSearches() {
-  const list = await api("/api/searches");
+  const list = (await api("/api/searches")).filter((s) => s.source !== "builder");
   const box = $("searches");
   box.replaceChildren();
   for (const s of list) {
@@ -166,7 +198,7 @@ async function loadSearches() {
     );
     box.append(row);
   }
-  if (!list.length) box.append(el("div", { class: "empty" }, "No searches yet. Add one below."));
+  if (!list.length) box.append(el("div", { class: "empty" }, "None. The builder's searches cover everything for now."));
 }
 
 $("addForm").addEventListener("submit", async (e) => {
@@ -181,8 +213,104 @@ $("addForm").addEventListener("submit", async (e) => {
   } catch (err) { showError("Could not add search: " + err.message); }
 });
 
+// ---------- search builder ----------
+const LISTS = { roles: "bRoles", locations: "bLocations", sites: "bSites", excludes: "bExcludes" };
+const lines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolean);
+
+function showBuilder(b) {
+  for (const [k, id] of Object.entries(LISTS)) $(id).value = (b[k] || []).join("\n");
+  $("bWindow").value = b.time_window || "d";
+  $("bCount").textContent = `${b.queries.length} generated searches (click to see them)`;
+  $("bQueries").replaceChildren(...b.queries.map((q) => el("li", {}, q)));
+}
+
+async function loadBuilder() { showBuilder(await api("/api/builder")); }
+
+$("bSave").addEventListener("click", async () => {
+  const body = { time_window: $("bWindow").value };
+  for (const [k, id] of Object.entries(LISTS)) body[k] = lines(id);
+  try {
+    const b = await api("/api/builder", { method: "PUT", body: JSON.stringify(body) });
+    showBuilder(b);
+    $("bInfo").textContent = `Saved. ${b.queries.length} searches will run.`;
+  } catch (e) { showError("Could not save lists: " + e.message); }
+});
+
+// ---------- browser-extension runs ----------
+let PROVIDER = "demo";
+let pollTimer = null;
+
+function showSummary(r) {
+  const parts = [];
+  if (r.searches_total !== undefined) parts.push(`${r.searches_run} of ${r.searches_total} searches`);
+  else if (r.searches_run !== undefined) parts.push(`${r.searches_run} searches`);
+  if (r.pages !== undefined) parts.push(`${r.pages} Google pages`);
+  parts.push(`${r.raw_results} raw results`, `${r.unique_jobs} unique jobs`, `${r.new_jobs} new`,
+             `${r.hidden_already_marked} hidden (already marked)`, `${r.skipped_not_a_job} skipped (not a single job)`);
+  $("summary").textContent = parts.join(" · ");
+  if (r.errors && r.errors.length) showError("Problems during the run:\n" + r.errors.join("\n"));
+  view = "latest"; renderTabs(); renderJobs(r.jobs);
+}
+
+function setRunning(on) {
+  $("runBtn").disabled = on;
+  $("runBtn").textContent = on ? "Running…" : "Run all searches";
+  $("stopBtn").style.display = on && PROVIDER === "browser" ? "inline-block" : "none";
+}
+
+async function pollBrowserRun(startedAfter) {
+  clearTimeout(pollTimer);
+  try {
+    const cur = await api("/api/runs/current");
+    if (cur.active) {
+      setRunning(true);
+      $("summary").textContent = `${cur.message} · ${cur.done} of ${cur.total} searches done · ` +
+        `${cur.pages} pages · ${cur.raw} results so far. Leave Chrome open; the Google tab works in the background.`;
+      pollTimer = setTimeout(() => pollBrowserRun(startedAfter), 2000);
+      return;
+    }
+    setRunning(false);
+    if (cur.last_run && cur.last_run.id > startedAfter) showSummary(await api(`/api/runs/${cur.last_run.id}/summary`));
+  } catch (e) {
+    setRunning(false);
+    showError("Lost contact with the server: " + e.message);
+  }
+}
+
+function extensionInstalled() { return !!document.documentElement.dataset.jobradarExtension; }
+
+async function runInBrowser() {
+  showError("");
+  if (!extensionInstalled()) {
+    showError("The Job Radar Collector extension isn't installed in this browser. " +
+              "See \"Install the Chrome extension\" in README.md, then reload this page.");
+    return;
+  }
+  const before = await api("/api/runs/current");
+  const lastId = before.last_run ? before.last_run.id : 0;
+  window.postMessage({ type: "JOBRADAR_RUN" }, "*");
+  setRunning(true);
+  $("summary").textContent = "Starting…";
+  setTimeout(() => pollBrowserRun(lastId), 1500);
+}
+
+window.addEventListener("message", (e) => {
+  if (e.source !== window || !e.data || e.data.type !== "JOBRADAR_REPLY") return;
+  const r = e.data.reply;
+  if (e.data.error || (r && r.ok === false)) {
+    showError("Extension: " + (e.data.error || r.error));
+    if (e.data.cmd === "run" && !(r && r.error && r.error.includes("already"))) setRunning(false);
+  }
+});
+
+$("stopBtn").addEventListener("click", () => {
+  window.postMessage({ type: "JOBRADAR_STOP" }, "*");
+  $("summary").textContent = "Stopping after the current page…";
+});
+
 // ---------- run ----------
 $("runBtn").addEventListener("click", async () => {
+  if (PROVIDER === "browser") return runInBrowser();
   const btn = $("runBtn");
   btn.disabled = true; btn.textContent = "Running…"; showError("");
   $("summary").textContent = "Searching. Each search can take a few seconds.";
@@ -272,12 +400,18 @@ function renderJobs(jobs) {
   try {
     const cfg = await api("/api/config");
     WINDOWS = cfg.windows;
+    PROVIDER = cfg.provider;
     const p = $("provider");
-    p.textContent = cfg.provider === "demo" ? "demo data: no real searches" : "search: " + cfg.provider;
+    p.textContent = { demo: "demo data: no real searches", browser: "search: your Chrome (free)",
+                      serper: "search: serper.dev (credits)" }[cfg.provider] || "search: " + cfg.provider;
     if (cfg.provider === "demo") p.classList.add("demo");
+    if (cfg.provider !== "serper") $("force").parentElement.style.display = "none";
     $("newWindow").replaceChildren(...windowSelect("d").children);
     $("newWindow").value = "d";
+    $("bWindow").replaceChildren(...windowSelect("d").children);
+    await loadBuilder();
     await loadSearches();
+    if (PROVIDER === "browser") pollBrowserRun(Infinity);   // a run already going? show its progress
     renderTabs();
     loadJobs();
   } catch (e) { showError("Could not reach the backend: " + e.message); }

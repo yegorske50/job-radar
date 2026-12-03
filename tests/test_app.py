@@ -21,10 +21,21 @@ def res(url, title="Engineer @ Acme"):
     return {"url": url, "title": title, "snippet": "s", "date": "1 hour ago"}
 
 
-def make_client(tmp_path, by_query):
+DEFAULT_Q = "engineer india site:jobs.ashbyhq.com"
+
+
+def with_one_search(client):
+    """Clear the generated (builder) searches and add one typed search, so a test
+    controls exactly what runs. Returns the client with .default_id set."""
+    client.put("/api/builder", json={"sites": []})
+    client.default_id = client.post("/api/searches", json={"query": DEFAULT_Q}).json()["id"]
+    return client
+
+
+def make_client(tmp_path, by_query, **settings):
     provider = FakeProvider(by_query)
-    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=provider)
-    return TestClient(app), provider
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), **settings}, provider=provider)
+    return with_one_search(TestClient(app)), provider
 
 
 # ---------- dedupe keys ----------
@@ -59,11 +70,13 @@ def test_title_parsing():
 
 
 # ---------- app behaviour ----------
-def test_default_search_is_seeded(tmp_path):
-    client, _ = make_client(tmp_path, {})
-    s = client.get("/api/searches").json()
-    assert [(x["query"], x["time_window"], x["enabled"]) for x in s] == [
-        ("engineer india site:jobs.ashbyhq.com", "d", 1)]
+def test_builder_preloads_searches_on_first_start(tmp_path):
+    client = TestClient(create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=FakeProvider({})))
+    searches = client.get("/api/searches").json()
+    assert len(searches) == 18 and all(x["source"] == "builder" for x in searches)
+    assert all(x["time_window"] == "d" for x in searches)
+    sites = {q["query"].split("site:")[1].split()[0] for q in searches}
+    assert {"greenhouse.io", "jobs.ashbyhq.com", "myworkdayjobs.com", "taleo.net"} <= sites
 
 
 def test_job_found_by_two_searches_is_shown_once(tmp_path):
@@ -118,7 +131,7 @@ def test_disabled_search_not_run_and_window_passed(tmp_path):
     client, provider = make_client(tmp_path, {})
     sid = client.post("/api/searches", json={"query": "dev pune site:jobs.lever.co",
                                               "time_window": "w"}).json()["id"]
-    client.patch("/api/searches/1", json={"enabled": False})
+    client.patch(f"/api/searches/{client.default_id}", json={"enabled": False})
     client.post("/api/run")
     assert provider.calls == [("dev pune site:jobs.lever.co", "w")]
     client.delete(f"/api/searches/{sid}")
@@ -141,7 +154,7 @@ def test_one_failing_search_does_not_kill_the_run(tmp_path):
             return [res(ZAP)]
 
     app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=Flaky({}))
-    client = TestClient(app)
+    client = with_one_search(TestClient(app))
     client.post("/api/searches", json={"query": "engineer india site:greenhouse.io"})
     out = client.post("/api/run").json()
     assert out["shown"] == 1 and len(out["errors"]) == 1
@@ -256,7 +269,7 @@ def test_force_and_edited_search_call_api_again(tmp_path):
     client.post("/api/run")
     client.post("/api/run?force=true")
     assert len(provider.calls) == 2                      # force ignores the cache
-    client.patch("/api/searches/1", json={"time_window": "w"})
+    client.patch(f"/api/searches/{client.default_id}", json={"time_window": "w"})
     client.post("/api/run")
     assert provider.calls[-1] == ("engineer india site:jobs.ashbyhq.com", "w")
     assert len(provider.calls) == 3                      # edited search = new search
@@ -273,7 +286,7 @@ def test_failed_search_is_not_cached(tmp_path):
             return [res(ZAP)]
 
     app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=FailOnce({}))
-    client = TestClient(app)
+    client = with_one_search(TestClient(app))
     assert len(client.post("/api/run").json()["errors"]) == 1
     assert client.post("/api/run").json()["shown"] == 1   # retried, not served from cache
 
@@ -281,7 +294,7 @@ def test_failed_search_is_not_cached(tmp_path):
 def test_cache_expires(tmp_path):
     provider = FakeProvider({})
     app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "CACHE_MINUTES": "0"}, provider=provider)
-    client = TestClient(app)
+    client = with_one_search(TestClient(app))
     client.post("/api/run"); client.post("/api/run")
     assert len(provider.calls) == 2                      # 0 = cache off
 
@@ -307,7 +320,7 @@ OKTA_D = "https://job-boards.greenhouse.io › okta › jobs"
 def test_redirect_first_then_real_url(tmp_path):
     provider = FakeProvider({})
     app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "CACHE_MINUTES": "0"}, provider=provider)
-    client = TestClient(app)
+    client = with_one_search(TestClient(app))
     q = "engineer india site:jobs.ashbyhq.com"
     provider.by_query[q] = [gres(GOTO_A, OKTA_T, OKTA_D)]
     key = client.post("/api/run").json()["jobs"][0]["key"]
@@ -404,6 +417,84 @@ def test_old_database_is_migrated(tmp_path):
         'Okta','greenhouse','',' ','rejected','t','t',1,NULL);""")
     old.commit(); old.close()
     provider = FakeProvider({"engineer india site:jobs.ashbyhq.com": [gres(GOTO_A, OKTA_T, OKTA_D)]})
-    client = TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=provider))
+    client = with_one_search(TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=provider)))
     out = client.post("/api/run").json()
     assert out["shown"] == 0 and out["hidden_already_marked"] == 1   # matched the old rejected row
+
+
+# ---------- search builder ----------
+def test_builder_groups_and_respects_32_word_limit():
+    from app.builder import generate, _words
+    qs = generate({"roles": ["python", "data engineer"], "locations": ["india", "pune"],
+                   "sites": ["greenhouse.io", "jobs.lever.co"], "excludes": ["sales", "account executive"]})
+    assert qs == ['(python OR "data engineer") (india OR pune) site:greenhouse.io -sales -"account executive"',
+                  '(python OR "data engineer") (india OR pune) site:jobs.lever.co -sales -"account executive"']
+    many = generate({"roles": [f"role{i}" for i in range(40)], "locations": ["india"], "sites": ["x.com"]})
+    assert len(many) > 1 and all(_words(q) <= 32 for q in many)
+    assert sorted(t for q in many for t in q.split("(")[1].split(")")[0].split(" OR ")) == \
+        sorted(f"role{i}" for i in range(40))           # every role kept, none lost in splitting
+
+
+def test_builder_save_replaces_generated_but_keeps_typed_searches(tmp_path):
+    client, _ = make_client(tmp_path, {})
+    r = client.put("/api/builder", json={"roles": ["python", " python ", ""], "locations": ["pune"],
+                                         "sites": ["jobs.lever.co"], "excludes": [], "time_window": "w"}).json()
+    assert r["roles"] == ["python"] and r["queries"] == ["python pune site:jobs.lever.co"]
+    s = client.get("/api/searches").json()
+    assert sorted((x["source"], x["query"], x["time_window"]) for x in s) == [
+        ("builder", "python pune site:jobs.lever.co", "w"), ("manual", DEFAULT_Q, "d")]
+    assert client.get("/api/builder").json()["roles"] == ["python"]
+
+
+# ---------- browser-extension run flow ----------
+def browser_client(tmp_path):
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "SEARCH_PROVIDER": "browser",
+                      "MAX_PAGES_PER_SEARCH": "4"}, provider=FakeProvider({}))
+    return with_one_search(TestClient(app))
+
+
+def test_browser_run_full_flow(tmp_path):
+    client = browser_client(tmp_path)
+    assert client.post("/api/run").status_code == 400          # server can't run in browser mode
+    plan = client.post("/api/runs/start").json()
+    assert plan["max_pages"] == 4 and plan["searches"][0]["tbs"] == "qdr:d"
+    sid, rid = plan["searches"][0]["id"], plan["run_id"]
+    assert client.post("/api/runs/start").status_code == 409  # one run at a time
+    client.post(f"/api/runs/{rid}/status", json={"message": "Search 1/1, page 1"})
+    cur = client.get("/api/runs/current").json()
+    assert cur["active"] and cur["message"] == "Search 1/1, page 1"
+    client.post(f"/api/runs/{rid}/page", json={"search_id": sid, "page": 1, "results": [
+        res(ZAP, "Sr. Backend Engineer @ Zapier"), res("https://jobs.ashbyhq.com/zapier")]})
+    client.post(f"/api/runs/{rid}/page", json={"search_id": sid, "page": 2, "last": True, "results": [
+        res(ZAP + "/application"), res("https://jobs.ashbyhq.com/acme/1111")]})
+    out = client.post(f"/api/runs/{rid}/finish", json={"errors": []}).json()
+    assert out["pages"] == 2 and out["raw_results"] == 4 and out["skipped_not_a_job"] == 1
+    assert out["shown"] == 2 and out["new_jobs"] == 2 and out["searches_run"] == 1
+    assert client.get("/api/runs/current").json()["active"] is False
+    assert client.get(f"/api/runs/{rid}/summary").json()["shown"] == 2
+    # Marks hold for browser runs too.
+    client.post("/api/jobs/status", json={"key": out["jobs"][0]["key"], "status": "rejected"})
+    rid2 = client.post("/api/runs/start").json()["run_id"]
+    client.post(f"/api/runs/{rid2}/page", json={"search_id": sid, "last": True, "results": [
+        res(ZAP), res("https://jobs.ashbyhq.com/acme/1111")]})
+    out2 = client.post(f"/api/runs/{rid2}/finish", json={"stopped": True}).json()
+    assert out2["shown"] == 1 and out2["hidden_already_marked"] == 1 and out2["new_jobs"] == 0
+    assert out2["errors"] == ["Stopped before all searches finished."]
+
+
+def test_posting_to_finished_or_unknown_run_is_refused(tmp_path):
+    client = browser_client(tmp_path)
+    rid = client.post("/api/runs/start").json()["run_id"]
+    client.post(f"/api/runs/{rid}/finish", json={})
+    assert client.post(f"/api/runs/{rid}/page", json={"search_id": 1}).status_code == 409
+    assert client.post("/api/runs/999/finish", json={}).status_code == 409
+
+
+def test_stale_browser_run_can_be_replaced(tmp_path, monkeypatch):
+    import app.main as m
+    client = browser_client(tmp_path)
+    client.post("/api/runs/start")
+    real = m.time.time
+    monkeypatch.setattr(m.time, "time", lambda: real() + 600)   # extension died 10 min ago
+    assert client.get("/api/runs/current").json()["active"] is False
+    assert client.post("/api/runs/start").status_code == 200

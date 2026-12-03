@@ -163,4 +163,4 @@ def make_provider(settings: dict):
         )
     if name == "demo":
         return DemoProvider(Path(__file__).parent / "demo_results.json")
-    raise SearchError(f"Unknown SEARCH_PROVIDER '{name}'. Use 'serper' or 'demo'.")
+    raise SearchError(f"Unknown SEARCH_PROVIDER '{name}'. Use 'browser', 'serper' or 'demo'.")

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -15,7 +16,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import db
+from . import builder, db
 from .dedupe import (board_and_company, canonical_key, fallback_key, is_fallback_key,
                      is_google_redirect, looks_like_board_page, split_title, title_slug)
 from .providers import WINDOWS, SearchError, make_provider
@@ -35,6 +36,31 @@ class SearchPatch(BaseModel):
     time_window: Window | None = None
     enabled: bool | None = None
 
+class BuilderIn(BaseModel):
+    roles: list[str] = []
+    locations: list[str] = []
+    sites: list[str] = []
+    excludes: list[str] = []
+    time_window: Window = "d"
+
+
+class PageIn(BaseModel):
+    """One Google results page sent by the browser extension."""
+    search_id: int
+    page: int = 1
+    results: list[dict] = []
+    last: bool = False            # True on the final page of this search
+
+
+class FinishIn(BaseModel):
+    errors: list[str] = []
+    stopped: bool = False
+
+
+class StatusMsgIn(BaseModel):
+    message: str = Field(default="", max_length=300)
+
+
 class StatusIn(BaseModel):
     key: str
     status: Literal["open", "applied", "rejected"]
@@ -52,7 +78,8 @@ def load_settings() -> dict:
                 k, v = line.split("=", 1)
                 settings[k.strip()] = v.strip().strip('"').strip("'")
     for k in ("SEARCH_PROVIDER", "SERPER_API_KEY", "SERPER_COUNTRY",
-              "MAX_PAGES_PER_SEARCH", "JOB_RADAR_DB", "CACHE_MINUTES"):
+              "MAX_PAGES_PER_SEARCH", "JOB_RADAR_DB", "CACHE_MINUTES",
+              "BROWSER_DELAY_MIN", "BROWSER_DELAY_MAX"):
         if os.environ.get(k):
             settings[k] = os.environ[k]
     return settings
@@ -73,6 +100,33 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         return state["provider"]
 
     app = FastAPI(title="Job Radar")
+    provider_name = settings.get("SEARCH_PROVIDER", "demo").lower()
+    # A browser-extension run in progress (the extension drives it page by page).
+    browser_run: dict = {}
+
+    # ---------- search builder ----------
+    def get_builder() -> dict:
+        row = conn.execute("SELECT value FROM settings WHERE key='builder'").fetchone()
+        return json.loads(row["value"]) if row else dict(builder.DEFAULTS)
+
+    def save_builder(cfg: dict) -> list[str]:
+        """Store the lists and replace the generated searches with fresh ones."""
+        cfg = {k: builder.clean(cfg.get(k)) for k in ("roles", "locations", "sites", "excludes")} | {
+            "time_window": cfg.get("time_window", "d")}
+        queries = builder.generate(cfg)
+        with conn_lock:
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('builder', ?)",
+                         (json.dumps(cfg),))
+            conn.execute("DELETE FROM searches WHERE source='builder'")
+            ts = db.now()
+            for q in queries:
+                conn.execute("""INSERT INTO searches (query, time_window, enabled, created_at, source)
+                                VALUES (?,?,1,?,'builder')""", (q, cfg["time_window"], ts))
+            conn.commit()
+        return queries
+
+    if conn.execute("SELECT 1 FROM settings WHERE key='builder'").fetchone() is None:
+        save_builder(dict(builder.DEFAULTS))   # first start: preload the default lists
 
     # ---------- helpers ----------
     def matched_by(keys: list[str], run_id: int | None = None) -> dict[str, list[str]]:
@@ -109,13 +163,22 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
 
     @app.get("/api/config")
     def config():
-        return {"provider": settings.get("SEARCH_PROVIDER", "demo"),
-                "windows": WINDOWS}
+        return {"provider": provider_name, "windows": WINDOWS}
 
     # ---------- searches ----------
     @app.get("/api/searches")
     def list_searches():
         return [dict(r) for r in conn.execute("SELECT * FROM searches ORDER BY id")]
+
+    @app.get("/api/builder")
+    def read_builder():
+        cfg = get_builder()
+        return cfg | {"queries": builder.generate(cfg)}
+
+    @app.put("/api/builder")
+    def write_builder(body: BuilderIn):
+        queries = save_builder(body.model_dump())
+        return get_builder() | {"queries": queries}
 
     @app.post("/api/searches", status_code=201)
     def add_search(s: SearchIn):
@@ -213,8 +276,76 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
             conn.commit()
         return results, False, spent
 
+    def ingest(run_id: int, search_id: int, results: list[dict]) -> int:
+        """Store one batch of results for one search. Returns how many were skipped
+        (board pages and other non-job links)."""
+        skipped = 0
+        with conn_lock:
+            ts = db.now()
+            for res in results:
+                url = str(res.get("url", "") or "")
+                title = str(res.get("title", "") or "")
+                if looks_like_board_page(title):
+                    skipped += 1         # "Jobs at X": whole board, not a job
+                    continue
+                key = canonical_key(url)
+                if key is None and is_google_redirect(url):
+                    # Real URL unknown: dedupe by company + title instead.
+                    key = fallback_key(str(res.get("displayed", "") or ""), title)
+                if key is None:          # board home page, not a job
+                    skipped += 1
+                    continue
+                board, slug = board_and_company(key)
+                role, company = split_title(title, slug)
+                if not company:
+                    company = "(company unknown)"
+                tslug = title_slug(title, slug)
+                key = match_existing(key, board, slug, tslug)
+                real_url = not is_google_redirect(url)
+                conn.execute(
+                    """INSERT INTO jobs (key, url, title, company, board, snippet,
+                                         google_age, status, first_seen, last_seen, first_run_id,
+                                         company_slug, title_slug)
+                       VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?)
+                       ON CONFLICT(key) DO UPDATE SET
+                         last_seen  = excluded.last_seen,
+                         google_age = COALESCE(NULLIF(excluded.google_age,''), jobs.google_age),
+                         snippet    = COALESCE(NULLIF(excluded.snippet,''), jobs.snippet),
+                         url        = CASE WHEN ? THEN excluded.url ELSE jobs.url END,
+                         company    = CASE WHEN jobs.company_slug = '' THEN excluded.company ELSE jobs.company END,
+                         company_slug = CASE WHEN jobs.company_slug = '' THEN excluded.company_slug ELSE jobs.company_slug END""",
+                    (key, url.split("#")[0], role, company, board,
+                     str(res.get("snippet", "") or "")[:600], str(res.get("date", "") or ""),
+                     ts, ts, run_id, slug, tslug, int(real_url)))
+                conn.execute("INSERT OR IGNORE INTO matches VALUES (?,?,?)", (key, search_id, run_id))
+            conn.commit()
+        return skipped
+
+    def summary(run_id: int, errors: list[str]) -> dict:
+        counts = conn.execute(
+            """SELECT COUNT(*) AS unique_jobs,
+                      SUM(j.status = 'open') AS shown,
+                      SUM(j.status != 'open') AS hidden_marked,
+                      SUM(j.first_run_id = ?) AS new_jobs
+               FROM jobs j WHERE j.key IN (SELECT job_key FROM matches WHERE run_id = ?)""",
+            (run_id, run_id)).fetchone()
+        return {
+            "run_id": run_id,
+            "unique_jobs": counts["unique_jobs"] or 0,
+            "shown": counts["shown"] or 0,
+            "hidden_already_marked": counts["hidden_marked"] or 0,
+            "new_jobs": counts["new_jobs"] or 0,
+            "errors": errors,
+            "jobs": job_rows(
+                "status='open' AND key IN (SELECT job_key FROM matches WHERE run_id=?)",
+                [run_id], run_id),
+        }
+
     @app.post("/api/run")
     def run(force: bool = False):
+        if provider_name == "browser":
+            raise HTTPException(400, "SEARCH_PROVIDER is 'browser': runs are done by the "
+                                     "Job Radar Chrome extension, not by the server.")
         if not run_lock.acquire(blocking=False):
             raise HTTPException(409, "A run is already in progress")
         try:
@@ -245,45 +376,7 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
                 cached += from_cache
                 credits += spent
                 raw += len(results)
-                with conn_lock:
-                    ts = db.now()
-                    for res in results:
-                        url = res.get("url", "")
-                        if looks_like_board_page(res.get("title", "")):
-                            skipped += 1         # "Jobs at X": whole board, not a job
-                            continue
-                        key = canonical_key(url)
-                        if key is None and is_google_redirect(url):
-                            # Real URL unknown: dedupe by company + title instead.
-                            key = fallback_key(res.get("displayed", ""), res.get("title", ""))
-                        if key is None:          # board home page, not a job
-                            skipped += 1
-                            continue
-                        board, slug = board_and_company(key)
-                        role, company = split_title(res.get("title", ""), slug)
-                        if not company:
-                            company = "(company unknown)"
-                        tslug = title_slug(res.get("title", ""), slug)
-                        key = match_existing(key, board, slug, tslug)
-                        real_url = not is_google_redirect(res["url"])
-                        conn.execute(
-                            """INSERT INTO jobs (key, url, title, company, board, snippet,
-                                                 google_age, status, first_seen, last_seen, first_run_id,
-                                                 company_slug, title_slug)
-                               VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?)
-                               ON CONFLICT(key) DO UPDATE SET
-                                 last_seen  = excluded.last_seen,
-                                 google_age = COALESCE(NULLIF(excluded.google_age,''), jobs.google_age),
-                                 snippet    = COALESCE(NULLIF(excluded.snippet,''), jobs.snippet),
-                                 url        = CASE WHEN ? THEN excluded.url ELSE jobs.url END,
-                                 company    = CASE WHEN jobs.company_slug = '' THEN excluded.company ELSE jobs.company END,
-                                 company_slug = CASE WHEN jobs.company_slug = '' THEN excluded.company_slug ELSE jobs.company_slug END""",
-                            (key, res["url"].split("#")[0], role, company, board,
-                             res.get("snippet", ""), res.get("date", ""), ts, ts, run_id,
-                             slug, tslug, int(real_url)))
-                        conn.execute("INSERT OR IGNORE INTO matches VALUES (?,?,?)",
-                                     (key, s["id"], run_id))
-                    conn.commit()
+                skipped += ingest(run_id, s["id"], results)
 
             with conn_lock:
                 conn.execute("""UPDATE runs SET finished_at=?, searches_run=?, raw_results=?,
@@ -291,32 +384,94 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
                              (db.now(), len(searches), raw, skipped, "\n".join(errors), run_id))
                 conn.commit()
 
-            counts = conn.execute(
-                """SELECT COUNT(*) AS unique_jobs,
-                          SUM(j.status = 'open') AS shown,
-                          SUM(j.status != 'open') AS hidden_marked,
-                          SUM(j.first_run_id = ?) AS new_jobs
-                   FROM jobs j WHERE j.key IN (SELECT job_key FROM matches WHERE run_id = ?)""",
-                (run_id, run_id)).fetchone()
-            return {
-                "run_id": run_id,
-                "searches_run": len(searches),
-                "from_cache": cached,
-                "credits_spent": credits,
-                "cache_minutes": cache_minutes,
-                "raw_results": raw,
-                "skipped_not_a_job": skipped,
-                "unique_jobs": counts["unique_jobs"] or 0,
-                "shown": counts["shown"] or 0,
-                "hidden_already_marked": counts["hidden_marked"] or 0,
-                "new_jobs": counts["new_jobs"] or 0,
-                "errors": errors,
-                "jobs": job_rows(
-                    "status='open' AND key IN (SELECT job_key FROM matches WHERE run_id=?)",
-                    [run_id], run_id),
-            }
+            return summary(run_id, errors) | {
+                "searches_run": len(searches), "from_cache": cached, "credits_spent": credits,
+                "cache_minutes": cache_minutes, "raw_results": raw, "skipped_not_a_job": skipped}
         finally:
             run_lock.release()
+
+    # ---------- browser-extension runs ----------
+    # The extension asks for the plan, opens each Google page in Chrome, and posts
+    # the results here page by page. The server only stores and dedupes.
+    STALE_SECONDS = 180
+
+    def stale() -> bool:
+        return bool(browser_run) and time.time() - browser_run["touched"] > STALE_SECONDS
+
+    @app.post("/api/runs/start")
+    def start_browser_run():
+        if browser_run and not stale():
+            raise HTTPException(409, "A browser run is already in progress")
+        browser_run.clear()
+        searches = [dict(r) for r in conn.execute(
+            "SELECT id, query, time_window FROM searches WHERE enabled=1 ORDER BY source DESC, id")]
+        if not searches:
+            raise HTTPException(400, "No enabled searches. Add or enable one first.")
+        with conn_lock:
+            run_id = conn.execute("INSERT INTO runs (started_at) VALUES (?)", (db.now(),)).lastrowid
+            conn.commit()
+        browser_run.update(run_id=run_id, total=len(searches), done=0, pages=0, raw=0,
+                           skipped=0, message="Starting", touched=time.time())
+        for s_ in searches:
+            s_["tbs"] = "" if s_["time_window"] == "any" else f"qdr:{s_['time_window']}"
+        return {"run_id": run_id, "searches": searches,
+                "max_pages": int(settings.get("MAX_PAGES_PER_SEARCH", "5")),
+                "delay_min": float(settings.get("BROWSER_DELAY_MIN", "6")),
+                "delay_max": float(settings.get("BROWSER_DELAY_MAX", "14"))}
+
+    def check_run(run_id: int) -> None:
+        if not browser_run or browser_run["run_id"] != run_id:
+            raise HTTPException(409, "That run is not active (finished or replaced)")
+        browser_run["touched"] = time.time()
+
+    @app.post("/api/runs/{run_id}/page")
+    def browser_page(run_id: int, body: PageIn):
+        check_run(run_id)
+        browser_run["skipped"] += ingest(run_id, body.search_id, body.results)
+        browser_run["raw"] += len(body.results)
+        browser_run["pages"] += 1
+        if body.last:
+            browser_run["done"] += 1
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/status")
+    def browser_status(run_id: int, body: StatusMsgIn):
+        check_run(run_id)
+        browser_run["message"] = body.message
+        return {"ok": True}
+
+    @app.post("/api/runs/{run_id}/finish")
+    def finish_browser_run(run_id: int, body: FinishIn):
+        check_run(run_id)
+        errors = list(body.errors) + (["Stopped before all searches finished."] if body.stopped else [])
+        info = dict(browser_run)
+        with conn_lock:
+            conn.execute("""UPDATE runs SET finished_at=?, searches_run=?, raw_results=?,
+                            skipped=?, errors=? WHERE id=?""",
+                         (db.now(), info["done"], info["raw"], info["skipped"], "\n".join(errors), run_id))
+            conn.commit()
+        browser_run.clear()
+        return summary(run_id, errors) | {
+            "searches_run": info["done"], "searches_total": info["total"], "pages": info["pages"],
+            "raw_results": info["raw"], "skipped_not_a_job": info["skipped"]}
+
+    @app.get("/api/runs/current")
+    def current_run():
+        if not browser_run or stale():
+            last = conn.execute("SELECT id, raw_results, searches_run, skipped, errors FROM runs "
+                                "WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
+            return {"active": False, "last_run": dict(last) if last else None}
+        return {"active": True} | {k: v for k, v in browser_run.items() if k != "touched"}
+
+    @app.get("/api/runs/{run_id}/summary")
+    def run_summary(run_id: int):
+        row = conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "No such run")
+        errors = [e for e in (row["errors"] or "").split("\n") if e]
+        return summary(run_id, errors) | {
+            "searches_run": row["searches_run"], "raw_results": row["raw_results"],
+            "skipped_not_a_job": row["skipped"]}
 
     # ---------- jobs ----------
     @app.get("/api/jobs")

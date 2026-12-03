@@ -12,7 +12,12 @@ CREATE TABLE IF NOT EXISTS searches (
     query       TEXT NOT NULL,
     time_window TEXT NOT NULL DEFAULT 'd',
     enabled     INTEGER NOT NULL DEFAULT 1,
-    created_at  TEXT NOT NULL
+    created_at  TEXT NOT NULL,
+    source      TEXT NOT NULL DEFAULT 'manual'   -- 'manual' (typed) or 'builder' (generated)
+);
+CREATE TABLE IF NOT EXISTS settings (           -- small key/value store (search builder lists)
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS jobs (
     key               TEXT PRIMARY KEY,   -- canonical dedupe key, e.g. ashby:zapier:<uuid>
@@ -59,9 +64,6 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_matches_run ON matches(run_id);
 """
 
-DEFAULT_SEARCH = ("engineer india site:jobs.ashbyhq.com", "d")
-
-
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -69,6 +71,8 @@ def now() -> str:
 def _migrate(conn: sqlite3.Connection) -> None:
     """Add columns that newer versions need to a database made by an older one."""
     from .dedupe import board_and_company, title_slug
+    if "source" not in {r[1] for r in conn.execute("PRAGMA table_info(searches)")}:
+        conn.execute("ALTER TABLE searches ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
     for col in ("company_slug", "title_slug"):
         if col not in cols:
@@ -87,9 +91,5 @@ def connect(path: Path) -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
     _migrate(conn)
-    if conn.execute("SELECT COUNT(*) FROM searches").fetchone()[0] == 0:
-        conn.execute(
-            "INSERT INTO searches (query, time_window, enabled, created_at) VALUES (?, ?, 1, ?)",
-            (*DEFAULT_SEARCH, now()))
     conn.commit()
     return conn

@@ -4,6 +4,9 @@ A small local website that runs your saved job searches. It stores every result 
 
 ## What it does
 
+- **Search builder.** Four lists you edit on the page (roles, locations, sites, words to exclude) are turned into grouped Google searches, one or two per site, e.g. `("data engineer" OR python OR MLOps) (india OR bengaluru OR pune) site:greenhouse.io -sales`. It comes preloaded with roles, Indian cities and the 9 hiring systems from the Hidden Job Board Playbook (18 searches). Edit the lists and press **Save lists**; typed **Extra searches** still work for anything else.
+- **Free searching in your own Chrome.** With `SEARCH_PROVIDER=browser`, pressing Run hands the searches to the Job Radar Collector extension, which opens each Google results page in a background tab at a human pace and sends the results to the app. No API, no credits, real job links.
+
 - **Saved searches.** Each one is a query plus a time window, e.g. `engineer india site:jobs.ashbyhq.com` with *Past 24 hours*. The first start adds that search for you. Add, edit, switch off or delete searches on the page.
 - **Run.** One button runs every enabled search through Google (via serper.dev) and stores the results.
 - **Dedupe.** Every result URL is turned into one key before it is stored, e.g. `ashby:zapier:<job id>`. The bare posting, its `/application` page, `?utm_...` links, `#:~:text=` highlights, `www.` and upper/lower case all map to the same key. Greenhouse's `boards.`, `job-boards.` and embed URLs collapse the same way, and so do Lever and Workable. Company board home pages (e.g. `jobs.ashbyhq.com/zapier`) are skipped because they are not a single job.
@@ -23,14 +26,26 @@ You need Python 3.10 or newer (`python --version`).
    - Windows: `copy .env.example .env`
    - macOS / Linux: `cp .env.example .env`
 
+## Install the Chrome extension (once)
+
+1. **Use a separate Chrome profile that is not signed in to Google** (Chrome menu → profile icon → Add). Automated searching is against Google's terms; keeping it away from your Google account limits the risk to that account.
+2. In that profile open `chrome://extensions`, switch on **Developer mode** (top right).
+3. Click **Load unpacked** and choose the `extension` folder inside `job-radar`.
+4. Open http://localhost:8000 in that same profile and press **Run all searches**. A Google tab opens in the background; leave Chrome open until the run finishes. Progress shows on the page, and **Stop** ends the run after the current page.
+5. **If Google shows "unusual traffic" / a CAPTCHA**, the run pauses, the Google tab comes to the front, and it waits up to 10 minutes for you to solve it, then continues by itself. The extension never solves or skips these checks.
+
+After `git pull`, if files in `extension/` changed, press the reload icon on the extension's card in `chrome://extensions`.
+
+**Speed:** about 10 seconds per Google page, so the 18 default searches take roughly 5–10 minutes. More roles mostly add searches per site; more sites add searches directly.
+
 ## Try it with demo data first
 
-`.env` starts with `SEARCH_PROVIDER=demo`, which uses saved sample results and spends no credits.
+Set `SEARCH_PROVIDER=demo` in `.env` to use saved sample results without any searching.
 
 5. Start it: `run.bat` (Windows) or `./run.sh` (macOS / Linux).
 6. Open http://localhost:8000 and press **Run all searches**.
 
-## Switch to real Google results
+## Optional: use serper.dev instead of the extension
 
 7. Sign up at https://serper.dev and copy your API key.
 8. Edit `.env`:
@@ -67,7 +82,10 @@ You need Python 3.10 or newer (`python --version`).
 | POST | `/api/searches` | add `{query, time_window, enabled}` |
 | PATCH | `/api/searches/{id}` | change any of those fields |
 | DELETE | `/api/searches/{id}` | delete a search (its jobs stay) |
-| POST | `/api/run` | run all enabled searches, return the unique open jobs from this run |
+| POST | `/api/run` | (serper/demo mode) run all enabled searches, return the unique open jobs from this run |
+| GET / PUT | `/api/builder` | the builder lists, and the searches they generate |
+| POST | `/api/runs/start`, `/api/runs/{id}/page`, `/api/runs/{id}/status`, `/api/runs/{id}/finish` | used by the extension: get the plan, send each results page, report progress, finish |
+| GET | `/api/runs/current`, `/api/runs/{id}/summary` | progress of a running browser run; summary of a finished one |
 | GET | `/api/jobs?view=latest\|open\|applied\|rejected` | list jobs |
 | POST | `/api/jobs/status` | `{key, status: open\|applied\|rejected}` |
 | GET | `/api/export.csv` | every job as CSV |
@@ -81,11 +99,13 @@ You need Python 3.10 or newer (`python --version`).
 ## Files
 
 ```
+app/builder.py     search builder: lists -> grouped Google searches
 app/dedupe.py      URL -> dedupe key, title/company parsing
 app/providers.py   serper.dev and demo search providers
 app/db.py          SQLite schema
 app/main.py        API and run logic
 app/server.py      entry point for uvicorn
 static/index.html  the page
+extension/         Job Radar Collector Chrome extension (runs the Google searches)
 tests/test_app.py  tests
 ```
