@@ -40,7 +40,7 @@ You need Python 3.10 or newer (`python --version`).
    ```
 9. Delete `jobs.db` so the demo jobs don't mix with real ones, then restart.
 
-**Credits:** each page of 10 results costs 1 credit, and a search fetches up to `MAX_PAGES_PER_SEARCH` pages (default 5), stopping early when a page comes back with fewer than 10 results. 11 searches cost at most 55 credits a run; narrow past-24-hour searches usually cost 1–3 each. Each extra country in `SERPER_COUNTRY` multiplies that.
+**Credits:** each page of 10 results costs 1 credit, and a search fetches up to `MAX_PAGES_PER_SEARCH` pages (default 5), stopping at a page with fewer than 5 results or nothing new. 11 searches cost at most 55 credits a run; narrow past-24-hour searches usually cost 1–3 each. Each extra country in `SERPER_COUNTRY` multiplies that.
 
 **Country:** `SERPER_COUNTRY` is empty by default, so no country is sent. Google's country setting reorders results; it doesn't drop pages from other countries. To be extra safe you can list several (`in,us`); each is searched and the results merged.
 
