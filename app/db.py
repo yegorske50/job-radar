@@ -27,7 +27,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     first_seen        TEXT NOT NULL,
     last_seen         TEXT NOT NULL,
     first_run_id      INTEGER,
-    status_changed_at TEXT
+    status_changed_at TEXT,
+    company_slug      TEXT NOT NULL DEFAULT '',   -- for matching redirect-link copies
+    title_slug        TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS runs (
     id            INTEGER PRIMARY KEY,
@@ -64,12 +66,27 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns that newer versions need to a database made by an older one."""
+    from .dedupe import board_and_company, title_slug
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+    for col in ("company_slug", "title_slug"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+    for row in conn.execute("SELECT key, title FROM jobs WHERE title_slug = ''").fetchall():
+        _, company = board_and_company(row[0])
+        conn.execute("UPDATE jobs SET company_slug=?, title_slug=? WHERE key=?",
+                     (company, title_slug(row[1], company), row[0]))
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_match ON jobs(board, title_slug)")
+
+
 def connect(path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     if conn.execute("SELECT COUNT(*) FROM searches").fetchone()[0] == 0:
         conn.execute(
             "INSERT INTO searches (query, time_window, enabled, created_at) VALUES (?, ?, 1, ?)",

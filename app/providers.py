@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import re
+
 import httpx
 
 from .dedupe import is_google_redirect, unwrap_google_url
@@ -14,6 +16,12 @@ from .dedupe import is_google_redirect, unwrap_google_url
 # Google's own time filter values (the tbs=qdr:* parameter).
 WINDOWS = {"h": "Past hour", "d": "Past 24 hours", "w": "Past week",
            "m": "Past month", "y": "Past year", "any": "Any time"}
+
+
+_JOB_URL_IN_HTML = re.compile(
+    r"https://(?:job-boards(?:\.eu)?\.greenhouse\.io|boards(?:\.eu)?\.greenhouse\.io|jobs\.ashbyhq\.com|"
+    r"jobs(?:\.eu)?\.lever\.co|apply\.workable\.com|[a-z0-9-]+\.(?:wd\d+\.)?myworkdayjobs\.com|"
+    r"jobs\.smartrecruiters\.com|[a-z0-9-]+\.recruitee\.com)/[^\s\"'<>]+")
 
 
 class SearchError(Exception):
@@ -55,6 +63,7 @@ class SerperProvider:
 
     def _search_one(self, query: str, window: str, country: str | None) -> list[dict]:
         results: list[dict] = []
+        seen: set[str] = set()
         for page in range(1, self.max_pages + 1):
             body = {"q": query, "num": 10, "page": page}
             if country:
@@ -75,15 +84,24 @@ class SerperProvider:
             data = r.json()
             self.credits_used += int(data.get("credits", 1) or 1)
             organic = data.get("organic", [])
+            new = 0
             for item in organic:
+                link = item.get("link", "")
+                if link in seen:
+                    continue
+                seen.add(link)
+                new += 1
                 results.append({
-                    "url": self._resolve(item.get("link", "")),
+                    "url": self._resolve(link),
                     "title": item.get("title", ""),
                     "snippet": item.get("snippet", ""),
                     "date": item.get("date", ""),
                     "displayed": item.get("displayedLink", ""),
                 })
-            if len(organic) < 10:  # last page reached, don't spend more credits
+            # Google often returns 8-9 results on a page that is NOT the last one (it
+            # drops near-duplicates), so a short page is not proof of the end. Stop only
+            # when a page is clearly the tail (under 5 results) or adds nothing new.
+            if len(organic) < 5 or new == 0:
                 break
         return results
 
@@ -106,6 +124,12 @@ class SerperProvider:
             loc = unwrap_google_url(loc) or loc
             if loc.startswith(("http://", "https://")) and not is_google_redirect(loc):
                 return loc
+        if r.status_code == 200:
+            # Some redirect pages answer 200 with the target in the HTML
+            # (meta refresh or a link) instead of a Location header.
+            m = _JOB_URL_IN_HTML.search(r.text[:20000])
+            if m:
+                return m.group(0).replace("&amp;", "&")
         return link
 
 

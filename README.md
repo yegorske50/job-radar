@@ -52,6 +52,9 @@ You need Python 3.10 or newer (`python --version`).
 - **"Past 24 hours" means Google indexed or updated the page in the last day.** It does not mean the job was posted then. Check the date on the posting.
 - **Only the search snippet is stored, not the full posting.** Open the link before deciding.
 - **Google redirect links.** Google sometimes returns `google.com/goto?url=...` instead of the job URL. The app follows that one redirect to get the real job link. If it can't, it keeps the redirect link and dedupes that job by company + title instead.
+- **Results vary between runs, even seconds apart.** Every API call can hit a different Google server, and deep result pages are not stable. In a test of 3 identical runs, each run found about 75% of the jobs that all 3 runs found together. Running the same search again (Force fresh search) adds the missing ones and dedupe merges them, but no number of Google runs is guaranteed complete.
+- **Redirect copies are merged.** If one run gets a job's real link and another gets a Google redirect for the same job, they are merged by company + role, and the real link and any Applied/Rejected mark are kept.
+- **Paging** continues past pages with 5-9 results (Google often trims a page that isn't the last) and stops at a page with under 5 results or nothing new. This costs at most 1 extra credit per search.
 - **The same job on two different boards** (say, Ashby and the company's own site) gets two keys and shows twice. Same board, same job = once.
 - **There is no login.** It listens on `127.0.0.1` only, so only your computer can reach it. Don't host it publicly as is.
 - **Your data lives in `jobs.db`** (SQLite). Back it up if you care about your marks. You can open it with any SQLite viewer.

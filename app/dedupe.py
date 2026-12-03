@@ -54,10 +54,25 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
 
 
+def board_for_host(host: str) -> str | None:
+    host = host.lower()
+    host = host[4:] if host.startswith("www.") else host
+    if re.fullmatch(r"(job-)?boards(\.eu)?\.greenhouse\.io", host):
+        return "greenhouse"
+    return {"jobs.ashbyhq.com": "ashby", "jobs.lever.co": "lever", "jobs.eu.lever.co": "lever",
+            "apply.workable.com": "workable"}.get(host)
+
+
+def title_slug(raw_title: str, company_slug: str = "") -> str:
+    """Normalised role name used to match the same job seen under two different links."""
+    return _slug(split_title(raw_title, company_slug)[0])
+
+
 def fallback_key(displayed_link: str, title: str) -> str | None:
     """Key for a result whose real URL is unknown (an unresolved Google redirect).
     Built from the shown path ('https://job-boards.greenhouse.io › couchbaseinc › jobs')
-    plus the title. Same company + same title = same job."""
+    plus the role: board:company:title-<role>, or board::title-<role> when the shown
+    path has no company. The app later merges it with the real-URL copy of the job."""
     if not title or looks_like_board_page(title):
         return None
     parts = [p.strip() for p in (displayed_link or "").split("›") if p.strip()]
@@ -66,14 +81,16 @@ def fallback_key(displayed_link: str, title: str) -> str | None:
     host = urlsplit(parts[0] if "://" in parts[0] else "https://" + parts[0]).netloc.lower()
     host = host[4:] if host.startswith("www.") else host
     segs = [p.lower() for p in parts[1:]]
-    title_slug = _slug(title.replace("Job Application for ", ""))
-    board = {"jobs.ashbyhq.com": "ashby", "jobs.lever.co": "lever", "jobs.eu.lever.co": "lever",
-             "apply.workable.com": "workable"}.get(host)
-    if re.fullmatch(r"(job-)?boards(\.eu)?\.greenhouse\.io", host):
-        board = "greenhouse"
-    if board and segs and segs[0] != "jobs":
-        return f"{board}:{segs[0]}:title-{title_slug}"
-    return "url:" + host + "/" + "/".join(segs + ["~" + title_slug])
+    company = segs[0] if segs and segs[0] not in ("jobs", "j") else ""
+    t = title_slug(title, company)
+    board = board_for_host(host)
+    if board:
+        return f"{board}:{company}:title-{t}"
+    return "url:" + host + "/" + "/".join(segs + ["~" + t])
+
+
+def is_fallback_key(key: str) -> bool:
+    return ":title-" in key or "/~" in key
 
 
 def canonical_key(url: str) -> str | None:

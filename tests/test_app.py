@@ -296,3 +296,114 @@ def test_serper_counts_credits_and_signature():
     p = SerperProvider("k", ["in"], max_pages=5, transport=httpx.MockTransport(handler))
     p.search("q", "d")
     assert p.credits_used == 1 and p.signature == "serper|gl=in|pages=5"
+
+
+# ---------- same job as real URL + unresolved redirect (from real exports) ----------
+OKTA_REAL = "https://job-boards.greenhouse.io/okta/jobs/8353207"
+OKTA_T = "Senior Manager, Site Reliability Engineering"
+OKTA_D = "https://job-boards.greenhouse.io › okta › jobs"
+
+
+def test_redirect_first_then_real_url(tmp_path):
+    provider = FakeProvider({})
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "CACHE_MINUTES": "0"}, provider=provider)
+    client = TestClient(app)
+    q = "engineer india site:jobs.ashbyhq.com"
+    provider.by_query[q] = [gres(GOTO_A, OKTA_T, OKTA_D)]
+    key = client.post("/api/run").json()["jobs"][0]["key"]
+    assert key.startswith("greenhouse:okta:title-")
+    client.post("/api/jobs/status", json={"key": key, "status": "rejected"})
+    provider.by_query[q] = [gres(OKTA_REAL, OKTA_T, OKTA_D)]
+    out = client.post("/api/run").json()
+    assert out["shown"] == 0 and out["hidden_already_marked"] == 1     # mark carried over
+    rejected = client.get("/api/jobs?view=rejected").json()
+    assert len(rejected) == 1 and rejected[0]["url"] == OKTA_REAL       # real link kept
+    assert client.get("/api/jobs?view=open").json() == []
+
+
+def test_company_less_redirect_merges_with_real(tmp_path):
+    # Export showed "Community Engineer" twice: real canonical_managed_posts URL and a
+    # redirect whose shown path had no company ("job-boards.greenhouse.io › jobs").
+    t = "Community Engineer (multiple roles and seniority levels)"
+    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+        gres("https://job-boards.greenhouse.io/canonical_managed_posts/jobs/8374291", t,
+             "https://job-boards.greenhouse.io › canonical_managed_posts › jobs"),
+        gres(GOTO_B, t, "https://job-boards.greenhouse.io › jobs")]})
+    assert client.post("/api/run").json()["shown"] == 1
+
+
+def test_job_application_title_matches_plain_title(tmp_path):
+    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+        gres("https://job-boards.greenhouse.io/couchbaseinc/jobs/4729241006",
+             "Job Application for Sr Software Engineer at Couchbase, Inc.",
+             "https://job-boards.greenhouse.io › couchbaseinc › jobs"),
+        gres(GOTO_A, "Sr Software Engineer", "https://job-boards.greenhouse.io › couchbaseinc › jobs")]})
+    assert client.post("/api/run").json()["shown"] == 1
+
+
+def test_two_different_jobs_same_company_stay_separate(tmp_path):
+    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+        gres(OKTA_REAL, OKTA_T, OKTA_D),
+        gres(GOTO_A, "Senior Software Engineer", OKTA_D)]})
+    assert client.post("/api/run").json()["shown"] == 2
+
+
+# ---------- pagination: don't stop on a short-but-not-last page ----------
+def _paging_provider(sizes):
+    import httpx, json
+    from app.providers import SerperProvider
+    asked = []
+
+    def handler(request):
+        page = json.loads(request.content)["page"]
+        asked.append(page)
+        n = sizes[page - 1] if page <= len(sizes) else 0
+        return httpx.Response(200, json={"credits": 1, "organic": [
+            {"link": f"https://jobs.lever.co/a/{page}-{i}", "title": "t"} for i in range(n)]})
+    return SerperProvider("k", max_pages=5, transport=httpx.MockTransport(handler)), asked
+
+
+def test_short_page_does_not_stop_paging():
+    p, asked = _paging_provider([10, 9, 10, 3])
+    assert len(p.search("q", "d")) == 32 and asked == [1, 2, 3, 4]
+
+
+def test_paging_stops_on_repeat_page():
+    import httpx
+    from app.providers import SerperProvider
+
+    def handler(request):          # Google repeating page 1 forever
+        return httpx.Response(200, json={"organic": [
+            {"link": f"https://jobs.lever.co/a/{i}", "title": "t"} for i in range(9)]})
+    p = SerperProvider("k", max_pages=5, transport=httpx.MockTransport(handler))
+    assert len(p.search("q", "d")) == 9 and p.credits_used == 2
+
+
+def test_redirect_resolved_from_html_body():
+    import httpx
+    from app.providers import SerperProvider
+    real = "https://job-boards.greenhouse.io/okta/jobs/8353207"
+
+    def handler(request):
+        if request.url.host == "google.serper.dev":
+            return httpx.Response(200, json={"organic": [{"link": GOTO_A, "title": "t"}]})
+        return httpx.Response(200, text=f'<meta http-equiv="refresh" content="0;url={real}">')
+    p = SerperProvider("k", transport=httpx.MockTransport(handler))
+    assert p.search("q", "d")[0]["url"] == real
+
+
+def test_old_database_is_migrated(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript("""CREATE TABLE jobs (key TEXT PRIMARY KEY, url TEXT NOT NULL, title TEXT NOT NULL,
+        company TEXT NOT NULL, board TEXT NOT NULL, snippet TEXT, google_age TEXT,
+        status TEXT NOT NULL DEFAULT 'open', first_seen TEXT NOT NULL, last_seen TEXT NOT NULL,
+        first_run_id INTEGER, status_changed_at TEXT);
+        INSERT INTO jobs VALUES ('greenhouse:okta:8353207','u','Senior Manager, Site Reliability Engineering',
+        'Okta','greenhouse','',' ','rejected','t','t',1,NULL);""")
+    old.commit(); old.close()
+    provider = FakeProvider({"engineer india site:jobs.ashbyhq.com": [gres(GOTO_A, OKTA_T, OKTA_D)]})
+    client = TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=provider))
+    out = client.post("/api/run").json()
+    assert out["shown"] == 0 and out["hidden_already_marked"] == 1   # matched the old rejected row

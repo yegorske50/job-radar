@@ -16,8 +16,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import db
-from .dedupe import (board_and_company, canonical_key, fallback_key,
-                     is_google_redirect, looks_like_board_page, split_title)
+from .dedupe import (board_and_company, canonical_key, fallback_key, is_fallback_key,
+                     is_google_redirect, looks_like_board_page, split_title, title_slug)
 from .providers import WINDOWS, SearchError, make_provider
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -153,6 +153,44 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
             raise HTTPException(404, "No such search")
 
     # ---------- run ----------
+    def match_existing(key: str, board: str, company: str, tslug: str) -> str:
+        """The same job can arrive once with its real URL and once as an unresolved
+        Google redirect. Both copies share board + company + role, so fold them into
+        one row: the real-URL key wins and keeps any Applied/Rejected mark.
+        Returns the key to store this result under."""
+        if not tslug:
+            return key
+        if is_fallback_key(key):
+            # Redirect copy: reuse an existing row for the same role at the same company.
+            rows = conn.execute(
+                """SELECT key FROM jobs WHERE board=? AND title_slug=?
+                   AND (company_slug=? OR ?='' OR company_slug='')""",
+                (board, tslug, company, company)).fetchall()
+            return rows[0]["key"] if len(rows) == 1 else key
+        # Real URL: absorb redirect copies saved earlier.
+        olds = conn.execute(
+            """SELECT * FROM jobs WHERE board=? AND title_slug=? AND company_slug IN (?, '')
+               AND key != ? AND (key LIKE '%:title-%' OR key LIKE '%/~%')""",
+            (board, tslug, company, key)).fetchall()
+        for old in olds:
+            exists = conn.execute("SELECT status FROM jobs WHERE key=?", (key,)).fetchone()
+            if exists is None:
+                # Copy the redirect row under the real key (keeps first_seen and the mark).
+                conn.execute(
+                    """INSERT INTO jobs (key, url, title, company, board, snippet, google_age, status,
+                                         first_seen, last_seen, first_run_id, status_changed_at,
+                                         company_slug, title_slug)
+                       SELECT ?, url, title, company, board, snippet, google_age, status,
+                              first_seen, last_seen, first_run_id, status_changed_at,
+                              company_slug, title_slug FROM jobs WHERE key=?""", (key, old["key"]))
+            elif exists["status"] == "open" and old["status"] != "open":
+                conn.execute("UPDATE jobs SET status=?, status_changed_at=? WHERE key=?",
+                             (old["status"], old["status_changed_at"], key))
+            conn.execute("UPDATE OR IGNORE matches SET job_key=? WHERE job_key=?", (key, old["key"]))
+            conn.execute("DELETE FROM matches WHERE job_key=?", (old["key"],))
+            conn.execute("DELETE FROM jobs WHERE key=?", (old["key"],))
+        return key
+
     def fetch(provider, query: str, window: str, force: bool):
         """Results for one search: from the cache if the same search (same provider
         settings) ran within CACHE_MINUTES, otherwise from the provider.
@@ -223,16 +261,26 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
                             continue
                         board, slug = board_and_company(key)
                         role, company = split_title(res.get("title", ""), slug)
+                        if not company:
+                            company = "(company unknown)"
+                        tslug = title_slug(res.get("title", ""), slug)
+                        key = match_existing(key, board, slug, tslug)
+                        real_url = not is_google_redirect(res["url"])
                         conn.execute(
                             """INSERT INTO jobs (key, url, title, company, board, snippet,
-                                                 google_age, status, first_seen, last_seen, first_run_id)
-                               VALUES (?,?,?,?,?,?,?,'open',?,?,?)
+                                                 google_age, status, first_seen, last_seen, first_run_id,
+                                                 company_slug, title_slug)
+                               VALUES (?,?,?,?,?,?,?,'open',?,?,?,?,?)
                                ON CONFLICT(key) DO UPDATE SET
                                  last_seen  = excluded.last_seen,
                                  google_age = COALESCE(NULLIF(excluded.google_age,''), jobs.google_age),
-                                 snippet    = COALESCE(NULLIF(excluded.snippet,''), jobs.snippet)""",
+                                 snippet    = COALESCE(NULLIF(excluded.snippet,''), jobs.snippet),
+                                 url        = CASE WHEN ? THEN excluded.url ELSE jobs.url END,
+                                 company    = CASE WHEN jobs.company_slug = '' THEN excluded.company ELSE jobs.company END,
+                                 company_slug = CASE WHEN jobs.company_slug = '' THEN excluded.company_slug ELSE jobs.company_slug END""",
                             (key, res["url"].split("#")[0], role, company, board,
-                             res.get("snippet", ""), res.get("date", ""), ts, ts, run_id))
+                             res.get("snippet", ""), res.get("date", ""), ts, ts, run_id,
+                             slug, tslug, int(real_url)))
                         conn.execute("INSERT OR IGNORE INTO matches VALUES (?,?,?)",
                                      (key, s["id"], run_id))
                     conn.commit()
