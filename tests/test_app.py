@@ -1,0 +1,298 @@
+from fastapi.testclient import TestClient
+
+from app.dedupe import canonical_key, split_title
+from app.main import create_app
+
+ZAP = "https://jobs.ashbyhq.com/zapier/b942f43e-6684-47f5-8caf-36af4cbfa7e8"
+
+
+class FakeProvider:
+    """Returns fixed results per query and counts calls."""
+    def __init__(self, by_query):
+        self.by_query = by_query
+        self.calls = []
+
+    def search(self, query, window):
+        self.calls.append((query, window))
+        return self.by_query.get(query, [])
+
+
+def res(url, title="Engineer @ Acme"):
+    return {"url": url, "title": title, "snippet": "s", "date": "1 hour ago"}
+
+
+def make_client(tmp_path, by_query):
+    provider = FakeProvider(by_query)
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=provider)
+    return TestClient(app), provider
+
+
+# ---------- dedupe keys ----------
+def test_same_ashby_job_with_junk_is_one_key():
+    variants = [ZAP, ZAP + "/", ZAP + "/application", ZAP + "?utm_source=x",
+                ZAP + "#:~:text=foo", ZAP.replace("https://", "http://www."),
+                ZAP.replace("zapier", "Zapier")]
+    assert {canonical_key(v) for v in variants} == {"ashby:zapier:b942f43e-6684-47f5-8caf-36af4cbfa7e8"}
+
+
+def test_greenhouse_hosts_collapse():
+    a = canonical_key("https://boards.greenhouse.io/acme/jobs/123")
+    b = canonical_key("https://job-boards.greenhouse.io/acme/jobs/123?gh_src=x")
+    c = canonical_key("https://boards.greenhouse.io/embed/job_app?for=acme&token=123")
+    assert a == b == c == "greenhouse:acme:123"
+
+
+def test_lever_apply_page_collapses():
+    assert canonical_key("https://jobs.lever.co/acme/abc-1/apply") == canonical_key("https://jobs.lever.co/acme/abc-1")
+
+
+def test_board_pages_are_not_jobs():
+    for url in ["https://jobs.ashbyhq.com/zapier", "https://boards.greenhouse.io/acme",
+                "https://jobs.lever.co/acme", "not a url"]:
+        assert canonical_key(url) is None
+
+
+def test_title_parsing():
+    assert split_title("Sr. Backend Engineer @ Zapier", "zapier") == ("Sr. Backend Engineer", "Zapier")
+    assert split_title("Job Application for Data Engineer at Acme Corp", "acme") == ("Data Engineer", "Acme Corp")
+    assert split_title("Senior Quantitative Developer", "true-talent") == ("Senior Quantitative Developer", "True Talent")
+
+
+# ---------- app behaviour ----------
+def test_default_search_is_seeded(tmp_path):
+    client, _ = make_client(tmp_path, {})
+    s = client.get("/api/searches").json()
+    assert [(x["query"], x["time_window"], x["enabled"]) for x in s] == [
+        ("engineer india site:jobs.ashbyhq.com", "d", 1)]
+
+
+def test_job_found_by_two_searches_is_shown_once(tmp_path):
+    client, _ = make_client(tmp_path, {
+        "engineer india site:jobs.ashbyhq.com": [res(ZAP, "Sr. Backend Engineer @ Zapier")],
+        "backend bengaluru site:jobs.ashbyhq.com": [res(ZAP + "/application?utm=1"),
+                                                     res("https://jobs.ashbyhq.com/acme/1111")],
+    })
+    client.post("/api/searches", json={"query": "backend bengaluru site:jobs.ashbyhq.com"})
+    out = client.post("/api/run").json()
+    assert out["raw_results"] == 3
+    assert out["unique_jobs"] == 2
+    zap = [j for j in out["jobs"] if j["company"] == "Zapier"]
+    assert len(zap) == 1
+    assert sorted(zap[0]["matched_by"]) == ["backend bengaluru site:jobs.ashbyhq.com",
+                                           "engineer india site:jobs.ashbyhq.com"]
+
+
+def test_marked_jobs_never_come_back(tmp_path):
+    client, _ = make_client(tmp_path, {
+        "engineer india site:jobs.ashbyhq.com": [res(ZAP), res("https://jobs.ashbyhq.com/acme/2222")],
+    })
+    first = client.post("/api/run").json()
+    assert first["shown"] == 2 and first["new_jobs"] == 2
+    key = first["jobs"][0]["key"]
+    assert client.post("/api/jobs/status", json={"key": key, "status": "rejected"}).status_code == 200
+
+    second = client.post("/api/run").json()
+    assert key not in [j["key"] for j in second["jobs"]]
+    assert second["shown"] == 1 and second["hidden_already_marked"] == 1
+    assert second["new_jobs"] == 0                     # nothing new on a repeat run
+    assert key not in [j["key"] for j in client.get("/api/jobs?view=open").json()]
+    assert key in [j["key"] for j in client.get("/api/jobs?view=rejected").json()]
+
+    # A later run must not reset the mark back to open.
+    client.post("/api/run")
+    assert key in [j["key"] for j in client.get("/api/jobs?view=rejected").json()]
+
+    # Undo puts it back.
+    client.post("/api/jobs/status", json={"key": key, "status": "open"})
+    assert key in [j["key"] for j in client.post("/api/run").json()["jobs"]]
+
+
+def test_board_pages_skipped_and_counted(tmp_path):
+    client, _ = make_client(tmp_path, {
+        "engineer india site:jobs.ashbyhq.com": [res("https://jobs.ashbyhq.com/zapier"), res(ZAP)]})
+    out = client.post("/api/run").json()
+    assert out["skipped_not_a_job"] == 1 and out["shown"] == 1
+
+
+def test_disabled_search_not_run_and_window_passed(tmp_path):
+    client, provider = make_client(tmp_path, {})
+    sid = client.post("/api/searches", json={"query": "dev pune site:jobs.lever.co",
+                                              "time_window": "w"}).json()["id"]
+    client.patch("/api/searches/1", json={"enabled": False})
+    client.post("/api/run")
+    assert provider.calls == [("dev pune site:jobs.lever.co", "w")]
+    client.delete(f"/api/searches/{sid}")
+    assert client.post("/api/run").status_code == 400  # nothing enabled
+
+
+def test_bad_status_and_unknown_job_rejected(tmp_path):
+    client, _ = make_client(tmp_path, {})
+    assert client.post("/api/jobs/status", json={"key": "x", "status": "maybe"}).status_code == 422
+    assert client.post("/api/jobs/status", json={"key": "nope", "status": "applied"}).status_code == 404
+
+
+def test_one_failing_search_does_not_kill_the_run(tmp_path):
+    from app.providers import SearchError
+
+    class Flaky(FakeProvider):
+        def search(self, query, window):
+            if "greenhouse" in query:
+                raise SearchError("rate limited")
+            return [res(ZAP)]
+
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=Flaky({}))
+    client = TestClient(app)
+    client.post("/api/searches", json={"query": "engineer india site:greenhouse.io"})
+    out = client.post("/api/run").json()
+    assert out["shown"] == 1 and len(out["errors"]) == 1
+
+
+def test_csv_export(tmp_path):
+    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [res(ZAP)]})
+    client.post("/api/run")
+    text = client.get("/api/export.csv").text
+    assert "status,title,company" in text and ZAP in text
+
+
+def test_country_setting():
+    from app.providers import SerperProvider, parse_countries
+    assert parse_countries("") == [] and parse_countries(" IN, us ,") == ["in", "us"]
+
+    sent = []
+
+    class P(SerperProvider):
+        def _search_one(self, query, window, country):
+            sent.append(country)
+            return [{"url": "https://x/1", "title": "", "snippet": "", "date": ""}]
+
+    assert P("k").search("q", "d") == [{"url": "https://x/1", "title": "", "snippet": "", "date": ""}]
+    assert sent == [None]                      # default: no country sent
+    sent.clear()
+    assert len(P("k", ["in", "us"]).search("q", "d")) == 1   # merged, no duplicate
+    assert sent == ["in", "us"]
+
+
+# ---------- Google redirect links ----------
+GOTO_A = "https://www.google.com/goto?url=CAESeAAA&gsessionid=s1"
+GOTO_B = "https://www.google.com/goto?url=CAESdBBB&gsessionid=s1"
+
+
+def gres(url, title, displayed):
+    return {"url": url, "title": title, "snippet": "", "date": "1 hour ago", "displayed": displayed}
+
+
+def test_redirect_links_are_not_merged_into_one_job(tmp_path):
+    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+        gres(GOTO_A, "Job Application for Sr Software Engineer at Couchbase, Inc.",
+             "https://job-boards.greenhouse.io › couchbaseinc › jobs"),
+        gres(GOTO_B, "Job Application for Software Engineer, Data at StarTree",
+             "https://job-boards.greenhouse.io › startree › jobs"),
+        gres(GOTO_B + "x", "Jobs at Smartsheet", "https://job-boards.greenhouse.io › smartsheet"),
+    ]})
+    out = client.post("/api/run").json()
+    assert out["shown"] == 2 and out["skipped_not_a_job"] == 1
+    assert sorted(j["company"] for j in out["jobs"]) == ["Couchbase, Inc.", "StarTree"]
+    assert all(j["key"].startswith("greenhouse:") for j in out["jobs"])
+
+
+def test_same_redirect_job_twice_is_one_job(tmp_path):
+    t, d = "Senior SDET I", "https://job-boards.greenhouse.io › blinkhealth › jobs"
+    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+        gres(GOTO_A, t, d), gres(GOTO_B, t, d)]})
+    assert client.post("/api/run").json()["shown"] == 1
+
+
+def test_provider_follows_goto_redirect_and_paginates():
+    import httpx
+    from app.providers import SerperProvider
+    real = "https://job-boards.greenhouse.io/couchbaseinc/jobs/123"
+    pages_asked = []
+
+    def handler(request):
+        if request.url.host == "google.serper.dev":
+            import json
+            body = json.loads(request.content)
+            pages_asked.append(body["page"])
+            n = 10 if body["page"] == 1 else 3          # page 1 full, page 2 partial
+            return httpx.Response(200, json={"organic": [
+                {"link": GOTO_A if i == 0 else f"https://job-boards.greenhouse.io/x/jobs/{body['page']}{i}",
+                 "title": f"Job {i}", "displayedLink": "d"} for i in range(n)]})
+        if request.url.host == "www.google.com":
+            return httpx.Response(302, headers={"location": real})
+        return httpx.Response(404)
+
+    p = SerperProvider("key", max_pages=5, transport=httpx.MockTransport(handler))
+    results = p.search("q", "d")
+    assert pages_asked == [1, 2]                        # stopped after the partial page
+    assert len(results) == 12 and results[0]["url"] == real   # same redirect on both pages = 1
+
+
+def test_unwrap_plain_google_url():
+    from app.dedupe import unwrap_google_url
+    assert unwrap_google_url("https://www.google.com/url?q=https://jobs.lever.co/a/b&sa=U") == "https://jobs.lever.co/a/b"
+    assert unwrap_google_url(GOTO_A) is None
+
+
+# ---------- cache: repeat runs don't call the API ----------
+def test_second_run_reuses_results_without_calling_api(tmp_path):
+    client, provider = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [res(ZAP)]})
+    first = client.post("/api/run").json()
+    second = client.post("/api/run").json()
+    assert len(provider.calls) == 1                     # API hit once only
+    assert first["from_cache"] == 0 and second["from_cache"] == 1
+    assert second["shown"] == 1                          # same jobs shown
+
+
+def test_marks_apply_to_cached_results(tmp_path):
+    client, provider = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [res(ZAP)]})
+    key = client.post("/api/run").json()["jobs"][0]["key"]
+    client.post("/api/jobs/status", json={"key": key, "status": "rejected"})
+    out = client.post("/api/run").json()
+    assert len(provider.calls) == 1 and out["shown"] == 0 and out["hidden_already_marked"] == 1
+
+
+def test_force_and_edited_search_call_api_again(tmp_path):
+    client, provider = make_client(tmp_path, {})
+    client.post("/api/run")
+    client.post("/api/run?force=true")
+    assert len(provider.calls) == 2                      # force ignores the cache
+    client.patch("/api/searches/1", json={"time_window": "w"})
+    client.post("/api/run")
+    assert provider.calls[-1] == ("engineer india site:jobs.ashbyhq.com", "w")
+    assert len(provider.calls) == 3                      # edited search = new search
+
+
+def test_failed_search_is_not_cached(tmp_path):
+    from app.providers import SearchError
+
+    class FailOnce(FakeProvider):
+        def search(self, query, window):
+            self.calls.append((query, window))
+            if len(self.calls) == 1:
+                raise SearchError("rate limited")
+            return [res(ZAP)]
+
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=FailOnce({}))
+    client = TestClient(app)
+    assert len(client.post("/api/run").json()["errors"]) == 1
+    assert client.post("/api/run").json()["shown"] == 1   # retried, not served from cache
+
+
+def test_cache_expires(tmp_path):
+    provider = FakeProvider({})
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "CACHE_MINUTES": "0"}, provider=provider)
+    client = TestClient(app)
+    client.post("/api/run"); client.post("/api/run")
+    assert len(provider.calls) == 2                      # 0 = cache off
+
+
+def test_serper_counts_credits_and_signature():
+    import httpx
+    from app.providers import SerperProvider
+
+    def handler(request):
+        return httpx.Response(200, json={"organic": [], "credits": 1})
+
+    p = SerperProvider("k", ["in"], max_pages=5, transport=httpx.MockTransport(handler))
+    p.search("q", "d")
+    assert p.credits_used == 1 and p.signature == "serper|gl=in|pages=5"

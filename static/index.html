@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job Radar</title>
+<style>
+  :root {
+    --bg: #f7f7f5; --panel: #fff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e4e3df;
+    --accent: #2f5bea; --ok: #1f8a4c; --bad: #c2362f; --new: #b7791f; --chip: #eef1fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141413; --panel: #1d1d1c; --ink: #ecebe6; --muted: #a09f99; --line: #33332f;
+            --accent: #7c9bff; --ok: #4cc386; --bad: #f0746c; --new: #e0b15a; --chip: #262a38; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--ink); }
+  main { max-width: 980px; margin: 0 auto; padding: 24px 20px 60px; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: var(--muted); font-weight: 600;
+       text-transform: uppercase; letter-spacing: .04em; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  .badge.demo { color: var(--new); border-color: var(--new); }
+  header a { margin-left: auto; color: var(--accent); font-size: 14px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+            padding: 16px; margin-bottom: 16px; }
+  .srow { display: grid; grid-template-columns: 24px 1fr 140px 32px; gap: 8px; align-items: center;
+          padding: 4px 0; }
+  .srow.add { grid-template-columns: 1fr 140px 80px; margin-top: 8px; padding-top: 12px;
+              border-top: 1px dashed var(--line); }
+  input[type=text], select { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px;
+       background: var(--bg); color: var(--ink); font: inherit; font-size: 14px; }
+  input[type=text]:focus, select:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+  .srow.off input[type=text] { opacity: .5; }
+  button { font: inherit; font-size: 14px; border-radius: 6px; border: 1px solid var(--line);
+           background: var(--panel); color: var(--ink); padding: 6px 12px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button:disabled { opacity: .5; cursor: default; }
+  .icon { padding: 4px 0; width: 32px; color: var(--muted); }
+  .run { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  #runBtn { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
+            padding: 10px 22px; font-size: 15px; }
+  #summary { color: var(--muted); font-size: 14px; flex-basis: 100%; }
+  .force { font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: center; cursor: pointer; }
+  .errors { color: var(--bad); font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
+  .tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+  .tab { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none;
+         color: var(--muted); padding: 8px 12px; }
+  .tab.on { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+  .job { border-top: 1px solid var(--line); padding: 12px 0; display: grid;
+         grid-template-columns: 1fr auto; gap: 6px 16px; }
+  .job:first-child { border-top: none; }
+  .title { font-weight: 600; font-size: 15.5px; color: var(--accent); text-decoration: none; }
+  .title:hover { text-decoration: underline; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .snippet { font-size: 13.5px; grid-column: 1; }
+  .chips { grid-column: 1; display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { font-size: 12px; background: var(--chip); padding: 2px 8px; border-radius: 99px;
+          font-family: ui-monospace, Menlo, monospace; }
+  .new { font-size: 11px; font-weight: 700; color: var(--new); border: 1px solid var(--new);
+         border-radius: 4px; padding: 0 5px; margin-left: 6px; vertical-align: 2px; }
+  .actions { grid-column: 2; grid-row: 1 / span 4; display: flex; flex-direction: column; gap: 6px; }
+  .applied { color: var(--ok); border-color: var(--ok); }
+  .reject { color: var(--bad); border-color: var(--bad); }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+  @media (max-width: 600px) {
+    .srow { grid-template-columns: 24px 1fr 32px; } .srow select { grid-column: 2; }
+    .srow.add { grid-template-columns: 1fr; }
+    .job { grid-template-columns: 1fr; } .actions { grid-column: 1; grid-row: auto; flex-direction: row; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Job Radar</h1>
+    <span class="badge" id="provider"></span>
+    <a href="/api/export.csv">Export all as CSV</a>
+  </header>
+
+  <section>
+    <h2>Searches</h2>
+    <div id="searches"></div>
+    <form class="srow add" id="addForm">
+      <input type="text" id="newQuery" placeholder="e.g. developer bengaluru site:jobs.lever.co" required>
+      <select id="newWindow"></select>
+      <button type="submit">Add</button>
+    </form>
+  </section>
+
+  <section>
+    <div class="run">
+      <button id="runBtn">Run all searches</button>
+      <label class="force" title="Ignore recent results and call the search API again. Uses credits.">
+        <input type="checkbox" id="force"> Force fresh search (uses credits)</label>
+      <span id="summary">Not run yet.</span>
+    </div>
+    <div class="errors" id="errors"></div>
+  </section>
+
+  <section>
+    <div class="tabs" id="tabs"></div>
+    <div id="jobs"></div>
+  </section>
+</main>
+
+<script>
+const VIEWS = [["latest", "Latest run"], ["open", "All open"], ["applied", "Applied"], ["rejected", "Rejected"]];
+let WINDOWS = {};
+let view = "latest";
+
+const $ = (id) => document.getElementById(id);
+function el(tag, props = {}, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (k === "class") n.className = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined)
+    n.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));  // text only: no HTML injection
+  return n;
+}
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  if (!r.ok) {
+    let msg = r.status + " " + r.statusText;
+    try { const j = await r.json(); msg = typeof j.detail === "string" ? j.detail : JSON.stringify(j.detail); } catch {}
+    throw new Error(msg);
+  }
+  return r.status === 204 ? null : r.json();
+}
+
+function windowSelect(value, onchange) {
+  const s = el("select", { onchange });
+  for (const [k, label] of Object.entries(WINDOWS)) s.append(el("option", { value: k, selected: k === value }, label));
+  return s;
+}
+
+function showError(msg) { $("errors").textContent = msg; }
+
+// ---------- searches ----------
+async function loadSearches() {
+  const list = await api("/api/searches");
+  const box = $("searches");
+  box.replaceChildren();
+  for (const s of list) {
+    const row = el("div", { class: "srow" + (s.enabled ? "" : " off") });
+    const patch = (body) => api(`/api/searches/${s.id}`, { method: "PATCH", body: JSON.stringify(body) })
+      .then(loadSearches).catch((e) => showError("Could not save search: " + e.message));
+    const q = el("input", { type: "text", value: s.query, title: "Edit, then press Enter or click away" });
+    q.addEventListener("change", () => q.value.trim() ? patch({ query: q.value.trim() }) : (q.value = s.query));
+    row.append(
+      el("input", { type: "checkbox", checked: !!s.enabled, title: "Include in runs",
+                    onchange: (e) => patch({ enabled: e.target.checked }) }),
+      q,
+      windowSelect(s.time_window, (e) => patch({ time_window: e.target.value })),
+      el("button", { class: "icon", title: "Delete search", onclick: async () => {
+        if (!confirm(`Delete search "${s.query}"? Jobs it found stay saved.`)) return;
+        await api(`/api/searches/${s.id}`, { method: "DELETE" }).catch((e) => showError(e.message));
+        loadSearches();
+      } }, "✕"),
+    );
+    box.append(row);
+  }
+  if (!list.length) box.append(el("div", { class: "empty" }, "No searches yet. Add one below."));
+}
+
+$("addForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const query = $("newQuery").value.trim();
+  if (!query) return;
+  try {
+    await api("/api/searches", { method: "POST", body: JSON.stringify({ query, time_window: $("newWindow").value }) });
+    $("newQuery").value = "";
+    $("newWindow").value = "d";
+    loadSearches();
+  } catch (err) { showError("Could not add search: " + err.message); }
+});
+
+// ---------- run ----------
+$("runBtn").addEventListener("click", async () => {
+  const btn = $("runBtn");
+  btn.disabled = true; btn.textContent = "Running…"; showError("");
+  $("summary").textContent = "Searching. Each search can take a few seconds.";
+  try {
+    const r = await api("/api/run" + ($("force").checked ? "?force=true" : ""), { method: "POST" });
+    $("force").checked = false;
+    const fresh = r.searches_run - r.from_cache - r.errors.length;
+    $("summary").textContent =
+      `${fresh} fetched (${r.credits_spent} credits) · ${r.from_cache} reused from the last ${r.cache_minutes} min (0 credits) · ` +
+      `${r.raw_results} raw results · ${r.unique_jobs} unique jobs · ` +
+      `${r.new_jobs} new · ${r.hidden_already_marked} hidden (already marked) · ` +
+      `${r.skipped_not_a_job} skipped (not a single job)`;
+    if (r.errors.length) showError("Some searches failed:\n" + r.errors.join("\n"));
+    view = "latest";
+    renderTabs();
+    renderJobs(r.jobs);
+  } catch (err) {
+    $("summary").textContent = "Run failed.";
+    showError(err.message);
+  } finally {
+    btn.disabled = false; btn.textContent = "Run all searches";
+  }
+});
+
+// ---------- jobs ----------
+function renderTabs() {
+  $("tabs").replaceChildren(...VIEWS.map(([k, label]) =>
+    el("button", { class: "tab" + (k === view ? " on" : ""), onclick: () => { view = k; renderTabs(); loadJobs(); } }, label)));
+}
+
+async function loadJobs() {
+  try { renderJobs(await api(`/api/jobs?view=${view}`)); }
+  catch (e) { showError("Could not load jobs: " + e.message); }
+}
+
+async function mark(job, status, card) {
+  card.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  try {
+    await api("/api/jobs/status", { method: "POST", body: JSON.stringify({ key: job.key, status }) });
+    card.remove();
+    if (!$("jobs").querySelector(".job")) renderJobs([]);
+  } catch (e) {
+    card.querySelectorAll("button").forEach((b) => (b.disabled = false));
+    showError("Could not save: " + e.message);
+  }
+}
+
+function fmtDate(iso) {
+  if (!iso) return "";
+  return new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+function renderJobs(jobs) {
+  const box = $("jobs");
+  box.replaceChildren();
+  if (!jobs.length) {
+    const msg = { latest: "No open jobs from the latest run. Press Run, or check the other tabs.",
+                  open: "No open jobs.", applied: "Nothing marked applied yet.",
+                  rejected: "Nothing rejected yet." }[view];
+    box.append(el("div", { class: "empty" }, msg));
+    return;
+  }
+  for (const j of jobs) {
+    const card = el("div", { class: "job" });
+    const actions = j.status === "open"
+      ? [el("button", { class: "applied", onclick: () => mark(j, "applied", card) }, "Applied"),
+         el("button", { class: "reject", onclick: () => mark(j, "rejected", card) }, "Reject")]
+      : [el("button", { onclick: () => mark(j, "open", card) }, "Move back to open")];
+    const seen = j.status === "open" ? `first seen ${fmtDate(j.first_seen)}`
+                                     : `${j.status} ${fmtDate(j.status_changed_at)}`;
+    card.append(
+      el("div", {},
+        el("a", { class: "title", href: j.url, target: "_blank", rel: "noopener noreferrer" }, j.title),
+        (view === "latest" ? j.is_new : j.new_in_latest_run) && j.status === "open" ? el("span", { class: "new" }, "NEW") : null),
+      el("div", { class: "meta" }, [j.company, j.board, j.google_age && `on Google: ${j.google_age}`, seen]
+        .filter(Boolean).join(" · ")),
+      j.snippet ? el("div", { class: "snippet" }, j.snippet) : null,
+      el("div", { class: "chips" }, j.matched_by.map((q) => el("span", { class: "chip", title: "Found by this search" }, q))),
+      el("div", { class: "actions" }, actions),
+    );
+    box.append(card);
+  }
+}
+
+// ---------- start ----------
+(async () => {
+  try {
+    const cfg = await api("/api/config");
+    WINDOWS = cfg.windows;
+    const p = $("provider");
+    p.textContent = cfg.provider === "demo" ? "demo data: no real searches" : "search: " + cfg.provider;
+    if (cfg.provider === "demo") p.classList.add("demo");
+    $("newWindow").replaceChildren(...windowSelect("d").children);
+    $("newWindow").value = "d";
+    await loadSearches();
+    renderTabs();
+    loadJobs();
+  } catch (e) { showError("Could not reach the backend: " + e.message); }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,88 @@
+# Job Radar
+
+A small local website that runs your saved job searches. It stores every result in SQLite and shows each job once, even when several searches find it. Once you mark a job **Applied** or **Rejected**, it is never shown again.
+
+## What it does
+
+- **Saved searches.** Each one is a query plus a time window, e.g. `engineer india site:jobs.ashbyhq.com` with *Past 24 hours*. The first start adds that search for you. Add, edit, switch off or delete searches on the page.
+- **Run.** One button runs every enabled search through Google (via serper.dev) and stores the results.
+- **Dedupe.** Every result URL is turned into one key before it is stored, e.g. `ashby:zapier:<job id>`. The bare posting, its `/application` page, `?utm_...` links, `#:~:text=` highlights, `www.` and upper/lower case all map to the same key. Greenhouse's `boards.`, `job-boards.` and embed URLs collapse the same way, and so do Lever and Workable. Company board home pages (e.g. `jobs.ashbyhq.com/zapier`) are skipped because they are not a single job.
+- **Marks.** Applied and Rejected are stored in the database. Every list the backend returns filters them out, and a later run never resets them. The *Applied* and *Rejected* tabs let you undo a mark.
+- **Export.** "Export all as CSV" downloads every job with its status, for a spreadsheet.
+
+## Setup (once)
+
+You need Python 3.10 or newer (`python --version`).
+
+1. Unzip and open a terminal in the `job-radar` folder.
+2. Create a virtual environment:
+   - Windows: `python -m venv .venv` then `.venv\Scripts\activate`
+   - macOS / Linux: `python3 -m venv .venv` then `source .venv/bin/activate`
+3. Install: `pip install -r requirements.txt`
+4. Copy the settings file:
+   - Windows: `copy .env.example .env`
+   - macOS / Linux: `cp .env.example .env`
+
+## Try it with demo data first
+
+`.env` starts with `SEARCH_PROVIDER=demo`, which uses saved sample results and spends no credits.
+
+5. Start it: `run.bat` (Windows) or `./run.sh` (macOS / Linux).
+6. Open http://localhost:8000 and press **Run all searches**.
+
+## Switch to real Google results
+
+7. Sign up at https://serper.dev and copy your API key.
+8. Edit `.env`:
+   ```
+   SEARCH_PROVIDER=serper
+   SERPER_API_KEY=your-key-here
+   ```
+9. Delete `jobs.db` so the demo jobs don't mix with real ones, then restart.
+
+**Credits:** each page of 10 results costs 1 credit, and a search fetches up to `MAX_PAGES_PER_SEARCH` pages (default 5), stopping early when a page comes back with fewer than 10 results. 11 searches cost at most 55 credits a run; narrow past-24-hour searches usually cost 1–3 each. Each extra country in `SERPER_COUNTRY` multiplies that.
+
+**Country:** `SERPER_COUNTRY` is empty by default, so no country is sent. Google's country setting reorders results; it doesn't drop pages from other countries. To be extra safe you can list several (`in,us`); each is searched and the results merged.
+
+**Repeat runs are free.** Every API result set is saved. If you press Run again within `CACHE_MINUTES` (default 60), the same search with the same settings reuses the saved results and spends 0 credits. Your Applied/Rejected marks still apply, so a quick rerun after marking jobs just hides them. Tick **Force fresh search** to call the API anyway. Editing a search's text or time window counts as a new search, so it is fetched.
+
+## Things to know
+
+- **Results won't exactly match your own Google.** Your browser results are personalised (signed in, location). The API results are not.
+- **"Past 24 hours" means Google indexed or updated the page in the last day.** It does not mean the job was posted then. Check the date on the posting.
+- **Only the search snippet is stored, not the full posting.** Open the link before deciding.
+- **Google redirect links.** Google sometimes returns `google.com/goto?url=...` instead of the job URL. The app follows that one redirect to get the real job link. If it can't, it keeps the redirect link and dedupes that job by company + title instead.
+- **The same job on two different boards** (say, Ashby and the company's own site) gets two keys and shows twice. Same board, same job = once.
+- **There is no login.** It listens on `127.0.0.1` only, so only your computer can reach it. Don't host it publicly as is.
+- **Your data lives in `jobs.db`** (SQLite). Back it up if you care about your marks. You can open it with any SQLite viewer.
+
+## API (what the page calls)
+
+| Method | Path | Does |
+|---|---|---|
+| GET | `/api/searches` | list saved searches |
+| POST | `/api/searches` | add `{query, time_window, enabled}` |
+| PATCH | `/api/searches/{id}` | change any of those fields |
+| DELETE | `/api/searches/{id}` | delete a search (its jobs stay) |
+| POST | `/api/run` | run all enabled searches, return the unique open jobs from this run |
+| GET | `/api/jobs?view=latest\|open\|applied\|rejected` | list jobs |
+| POST | `/api/jobs/status` | `{key, status: open\|applied\|rejected}` |
+| GET | `/api/export.csv` | every job as CSV |
+
+`time_window` is `h`, `d`, `w`, `m`, `y` or `any` (Google's past hour, day, week, month, year).
+
+## Tests
+
+`python -m pytest -q` covers URL dedupe, a job found by two searches showing once, marks surviving reruns, board pages being skipped, one failing search not stopping the run, and CSV export.
+
+## Files
+
+```
+app/dedupe.py      URL -> dedupe key, title/company parsing
+app/providers.py   serper.dev and demo search providers
+app/db.py          SQLite schema
+app/main.py        API and run logic
+app/server.py      entry point for uvicorn
+static/index.html  the page
+tests/test_app.py  tests
+```
