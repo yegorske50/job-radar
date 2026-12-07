@@ -14,6 +14,7 @@ DEFAULTS: dict = {
     "roles": [
         "software engineer", "backend", "python", "data engineer", "machine learning",
         "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM engineer",
+        "engineer", "developer",
     ],
     "locations": [
         "india", "bengaluru", "bangalore", "hyderabad", "pune",
@@ -46,6 +47,12 @@ PREVIOUS_DEFAULT_LISTS = [
         "roles": ["software engineer", "backend", "python", "data engineer", "machine learning",
                   "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM"],
         "locations": DEFAULTS["locations"], "sites": _SITES, "excludes": _OLD_EXCLUDES,
+    },
+    {   # Dec 7 2026, second version
+        "roles": ["software engineer", "backend", "python", "data engineer", "machine learning",
+                  "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM engineer"],
+        "locations": DEFAULTS["locations"], "sites": _SITES,
+        "excludes": ["counsel", "legal", "recruiter", "account executive"],
     },
 ]
 
