@@ -266,7 +266,12 @@ function showSummary(r) {
   const bySite = Object.entries(r.jobs_by_site || {}).sort((a, b) => b[1] - a[1])
     .map(([site, n]) => `${site} ${n}`).join(", ");
   $("summary").textContent = parts.join(" · ") + (bySite ? `\nJobs found per site: ${bySite}` : "");
-  if (r.errors && r.errors.length) showError("Problems during the run:\n" + r.errors.join("\n"));
+  const problems = [...(r.errors || [])];
+  if (r.zero_result_searches && r.searches_run && r.zero_result_searches / r.searches_run >= 0.3)
+    problems.push(`Google returned no results at all for ${r.zero_result_searches} of ${r.searches_run} searches. ` +
+      "That usually means Google is limiting your connection and showing empty pages, so this run is incomplete. " +
+      "Try again in a few hours, use longer delays, or run in a Chrome profile that is signed in to Google.");
+  if (problems.length) showError("Problems during the run:\n" + problems.join("\n"));
   view = "latest"; renderTabs(); renderJobs(r.jobs);
 }
 

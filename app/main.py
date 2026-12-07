@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
@@ -66,6 +67,14 @@ class StatusIn(BaseModel):
     key: str
     status: Literal["open", "applied", "rejected"]
 
+
+
+def site_of(query: str) -> str:
+    """'engineer india site:jobs.lever.co' -> 'jobs.lever.co'."""
+    for word in query.split():
+        if word.lower().startswith("site:"):
+            return word[5:].lower().lstrip("*.").rstrip("/")
+    return ""
 
 
 def load_settings() -> dict:
@@ -292,15 +301,37 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
             conn.commit()
         return results, False, spent
 
+    def host_of(res: dict) -> str:
+        """Site a result belongs to: from its real link, or from the address Google
+        displays under the title when the link is a Google redirect."""
+        url = str(res.get("url", "") or "")
+        if is_google_redirect(url):
+            url = str(res.get("displayed", "") or "").split("›")[0].strip()
+            if url and "://" not in url:
+                url = "https://" + url
+        try:
+            host = urlsplit(url).netloc.lower().split(":")[0]
+        except ValueError:
+            return ""
+        return host[4:] if host.startswith("www.") else host
+
     def ingest(run_id: int, search_id: int, results: list[dict]) -> int:
         """Store one batch of results for one search. Returns how many were skipped
-        (board pages and other non-job links)."""
+        (board pages, non-job links, and results from a site other than the
+        search's site: Google sometimes drops site: and returns news or videos)."""
         skipped = 0
+        row = conn.execute("SELECT query FROM searches WHERE id=?", (search_id,)).fetchone()
+        site = site_of(row["query"]) if row else ""
         with conn_lock:
             ts = db.now()
             for res in results:
                 url = str(res.get("url", "") or "")
                 title = str(res.get("title", "") or "")
+                if site:
+                    host = host_of(res)
+                    if not host or not (host == site or host.endswith("." + site)):
+                        skipped += 1
+                        continue
                 if looks_like_board_page(title):
                     skipped += 1         # "Jobs at X": whole board, not a job
                     continue
@@ -421,12 +452,6 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
     def stale() -> bool:
         return bool(browser_run) and time.time() - browser_run["touched"] > STALE_SECONDS
 
-    def site_of(query: str) -> str:
-        for word in query.split():
-            if word.lower().startswith("site:"):
-                return word[5:].lower()
-        return ""
-
     def interleave(searches: list[dict]) -> list[dict]:
         """Typed searches first, then the generated ones in rotation across sites
         (greenhouse, lever, workday, ..., greenhouse, lever, ...), so a run cut short
@@ -476,7 +501,7 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
             conn.commit()
         browser_run.update(run_id=run_id, total=len(searches), done=0, pages=0, raw=0,
                            skipped=0, skipped_recent=skipped_recent, message="Starting",
-                           touched=time.time())
+                           touched=time.time(), per_search={}, zero=0)
         for s_ in searches:
             s_["tbs"] = "" if s_["time_window"] == "any" else f"qdr:{s_['time_window']}"
             del s_["source"]
@@ -496,8 +521,12 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         browser_run["skipped"] += ingest(run_id, body.search_id, body.results)
         browser_run["raw"] += len(body.results)
         browser_run["pages"] += 1
+        per = browser_run["per_search"]
+        per[body.search_id] = per.get(body.search_id, 0) + len(body.results)
         if body.last:
             browser_run["done"] += 1
+            if per[body.search_id] == 0:
+                browser_run["zero"] += 1
             with conn_lock:
                 conn.execute("INSERT OR IGNORE INTO search_done VALUES (?,?,?)",
                              (body.search_id, run_id, db.now()))
@@ -524,7 +553,7 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         return summary(run_id, errors) | {
             "searches_run": info["done"], "searches_total": info["total"], "pages": info["pages"],
             "raw_results": info["raw"], "skipped_not_a_job": info["skipped"],
-            "skipped_recent": info["skipped_recent"]}
+            "skipped_recent": info["skipped_recent"], "zero_result_searches": info["zero"]}
 
     @app.get("/api/runs/current")
     def current_run():
@@ -532,7 +561,7 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
             last = conn.execute("SELECT id, raw_results, searches_run, skipped, errors FROM runs "
                                 "WHERE finished_at IS NOT NULL ORDER BY id DESC LIMIT 1").fetchone()
             return {"active": False, "last_run": dict(last) if last else None}
-        return {"active": True} | {k: v for k, v in browser_run.items() if k != "touched"}
+        return {"active": True} | {k: v for k, v in browser_run.items() if k not in ("touched", "per_search")}
 
     @app.get("/api/runs/{run_id}/summary")
     def run_summary(run_id: int):

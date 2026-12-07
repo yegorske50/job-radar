@@ -24,18 +24,19 @@ def res(url, title="Engineer @ Acme"):
 DEFAULT_Q = "engineer india site:jobs.ashbyhq.com"
 
 
-def with_one_search(client):
+def with_one_search(client, query=DEFAULT_Q):
     """Clear the generated (builder) searches and add one typed search, so a test
     controls exactly what runs. Returns the client with .default_id set."""
     client.put("/api/builder", json={"sites": []})
-    client.default_id = client.post("/api/searches", json={"query": DEFAULT_Q}).json()["id"]
+    client.default_id = client.post("/api/searches", json={"query": query}).json()["id"]
     return client
 
 
 def make_client(tmp_path, by_query, **settings):
     provider = FakeProvider(by_query)
     app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), **settings}, provider=provider)
-    return with_one_search(TestClient(app)), provider
+    query = next(iter(by_query)) if len(by_query) == 1 else DEFAULT_Q
+    return with_one_search(TestClient(app), query), provider
 
 
 # ---------- dedupe keys ----------
@@ -198,7 +199,7 @@ def gres(url, title, displayed):
 
 
 def test_redirect_links_are_not_merged_into_one_job(tmp_path):
-    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+    client, _ = make_client(tmp_path, {"engineer india site:greenhouse.io": [
         gres(GOTO_A, "Job Application for Sr Software Engineer at Couchbase, Inc.",
              "https://job-boards.greenhouse.io › couchbaseinc › jobs"),
         gres(GOTO_B, "Job Application for Software Engineer, Data at StarTree",
@@ -213,7 +214,7 @@ def test_redirect_links_are_not_merged_into_one_job(tmp_path):
 
 def test_same_redirect_job_twice_is_one_job(tmp_path):
     t, d = "Senior SDET I", "https://job-boards.greenhouse.io › blinkhealth › jobs"
-    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+    client, _ = make_client(tmp_path, {"engineer india site:greenhouse.io": [
         gres(GOTO_A, t, d), gres(GOTO_B, t, d)]})
     assert client.post("/api/run").json()["shown"] == 1
 
@@ -323,8 +324,8 @@ OKTA_D = "https://job-boards.greenhouse.io › okta › jobs"
 def test_redirect_first_then_real_url(tmp_path):
     provider = FakeProvider({})
     app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "CACHE_MINUTES": "0"}, provider=provider)
-    client = with_one_search(TestClient(app))
-    q = "engineer india site:jobs.ashbyhq.com"
+    q = "engineer india site:greenhouse.io"
+    client = with_one_search(TestClient(app), q)
     provider.by_query[q] = [gres(GOTO_A, OKTA_T, OKTA_D)]
     key = client.post("/api/run").json()["jobs"][0]["key"]
     assert key.startswith("greenhouse:okta:title-")
@@ -341,7 +342,7 @@ def test_company_less_redirect_merges_with_real(tmp_path):
     # Export showed "Community Engineer" twice: real canonical_managed_posts URL and a
     # redirect whose shown path had no company ("job-boards.greenhouse.io › jobs").
     t = "Community Engineer (multiple roles and seniority levels)"
-    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+    client, _ = make_client(tmp_path, {"engineer india site:greenhouse.io": [
         gres("https://job-boards.greenhouse.io/canonical_managed_posts/jobs/8374291", t,
              "https://job-boards.greenhouse.io › canonical_managed_posts › jobs"),
         gres(GOTO_B, t, "https://job-boards.greenhouse.io › jobs")]})
@@ -349,7 +350,7 @@ def test_company_less_redirect_merges_with_real(tmp_path):
 
 
 def test_job_application_title_matches_plain_title(tmp_path):
-    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+    client, _ = make_client(tmp_path, {"engineer india site:greenhouse.io": [
         gres("https://job-boards.greenhouse.io/couchbaseinc/jobs/4729241006",
              "Job Application for Sr Software Engineer at Couchbase, Inc.",
              "https://job-boards.greenhouse.io › couchbaseinc › jobs"),
@@ -358,7 +359,7 @@ def test_job_application_title_matches_plain_title(tmp_path):
 
 
 def test_two_different_jobs_same_company_stay_separate(tmp_path):
-    client, _ = make_client(tmp_path, {"engineer india site:jobs.ashbyhq.com": [
+    client, _ = make_client(tmp_path, {"engineer india site:greenhouse.io": [
         gres(OKTA_REAL, OKTA_T, OKTA_D),
         gres(GOTO_A, "Senior Software Engineer", OKTA_D)]})
     assert client.post("/api/run").json()["shown"] == 2
@@ -419,8 +420,9 @@ def test_old_database_is_migrated(tmp_path):
         INSERT INTO jobs VALUES ('greenhouse:okta:8353207','u','Senior Manager, Site Reliability Engineering',
         'Okta','greenhouse','',' ','rejected','t','t',1,NULL);""")
     old.commit(); old.close()
-    provider = FakeProvider({"engineer india site:jobs.ashbyhq.com": [gres(GOTO_A, OKTA_T, OKTA_D)]})
-    client = with_one_search(TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=provider)))
+    provider = FakeProvider({"engineer india site:greenhouse.io": [gres(GOTO_A, OKTA_T, OKTA_D)]})
+    client = with_one_search(TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=provider)),
+                             "engineer india site:greenhouse.io")
     out = client.post("/api/run").json()
     assert out["shown"] == 0 and out["hidden_already_marked"] == 1   # matched the old rejected row
 
@@ -573,3 +575,46 @@ def test_summary_counts_jobs_per_site(tmp_path):
         res(ZAP), res("https://jobs.ashbyhq.com/acme/1111")]})
     out = client.post(f"/api/runs/{rid}/finish", json={}).json()
     assert out["jobs_by_site"] == {"jobs.ashbyhq.com": 2}
+
+
+# ---------- site filter, Workday, empty-search warning (from live Google test, Dec 7) ----------
+def test_off_site_results_are_dropped(tmp_path):
+    # Google sometimes ignores site: and returns news/videos.
+    client, _ = make_client(tmp_path, {"engineer india site:myworkdayjobs.com": [
+        res("https://www.hotstar.com/in/sports/cricket/live", "Majhi Mumbai vs Ahmedabad Lions"),
+        gres(GOTO_A, "DevOps Engineer 1 - Myworkdayjobs.com",
+             "https://illumina.wd1.myworkdayjobs.com › job › DevOp..."),
+        gres(GOTO_B, "Some video", "https://www.youtube.com › watch")]})
+    out = client.post("/api/run").json()
+    assert out["shown"] == 1 and out["skipped_not_a_job"] == 2
+    job = out["jobs"][0]
+    assert job["board"] == "workday" and job["title"] == "DevOps Engineer 1"
+    assert job["key"] == "workday:illumina:title-devops-engineer-1"
+
+
+def test_workday_real_url_keys():
+    from app.dedupe import canonical_key, board_for_host
+    u = "https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite/job/India-Bengaluru/Senior-Engineer_JR1234567"
+    assert canonical_key(u) == "workday:nvidia:jr1234567"
+    assert canonical_key(u + "/apply") == "workday:nvidia:jr1234567"
+    assert canonical_key("https://nvidia.wd5.myworkdayjobs.com/en-US/NVIDIAExternalCareerSite") is None
+    assert board_for_host("intel.wd1.myworkdayjobs.com") == "workday"
+
+
+def test_site_with_subdomains_is_kept(tmp_path):
+    client, _ = make_client(tmp_path, {"engineer india site:greenhouse.io": [
+        res("https://job-boards.greenhouse.io/okta/jobs/1"), res("https://boards.eu.greenhouse.io/x/jobs/2")]})
+    assert client.post("/api/run").json()["shown"] == 2
+
+
+def test_zero_result_searches_are_counted(tmp_path):
+    client = browser_client(tmp_path)
+    client.post("/api/searches", json={"query": "python site:jobs.lever.co"})
+    plan = client.post("/api/runs/start").json()
+    rid = plan["run_id"]
+    a, b = plan["searches"][0]["id"], plan["searches"][1]["id"]
+    client.post(f"/api/runs/{rid}/page", json={"search_id": a, "results": [res(ZAP)]})
+    client.post(f"/api/runs/{rid}/page", json={"search_id": a, "last": True, "results": []})
+    client.post(f"/api/runs/{rid}/page", json={"search_id": b, "last": True, "results": []})
+    out = client.post(f"/api/runs/{rid}/finish", json={}).json()
+    assert out["zero_result_searches"] == 1 and out["searches_run"] == 2

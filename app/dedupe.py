@@ -54,11 +54,16 @@ def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
 
 
+_WORKDAY_HOST = re.compile(r"([a-z0-9-]+)\.wd\d+\.myworkdayjobs\.com")
+
+
 def board_for_host(host: str) -> str | None:
     host = host.lower()
     host = host[4:] if host.startswith("www.") else host
     if re.fullmatch(r"(job-)?boards(\.eu)?\.greenhouse\.io", host):
         return "greenhouse"
+    if _WORKDAY_HOST.fullmatch(host):
+        return "workday"
     return {"jobs.ashbyhq.com": "ashby", "jobs.lever.co": "lever", "jobs.eu.lever.co": "lever",
             "apply.workable.com": "workable"}.get(host)
 
@@ -82,6 +87,9 @@ def fallback_key(displayed_link: str, title: str) -> str | None:
     host = host[4:] if host.startswith("www.") else host
     segs = [p.lower() for p in parts[1:]]
     company = segs[0] if segs and segs[0] not in ("jobs", "j") else ""
+    wd = _WORKDAY_HOST.fullmatch(host)
+    if wd:
+        company = wd.group(1)        # tenant: illumina.wd1.myworkdayjobs.com -> illumina
     t = title_slug(title, company)
     board = board_for_host(host)
     if board:
@@ -131,6 +139,16 @@ def canonical_key(url: str) -> str | None:
             return f"lever:{parts[0].lower()}:{parts[1].lower()}"
         return None
 
+    # Workday: <tenant>.wd<N>.myworkdayjobs.com/[locale/]<site>/job/<location>/<Title>_<JobID>
+    wd = _WORKDAY_HOST.fullmatch(host)
+    if wd:
+        low = [p.lower() for p in parts]
+        if "job" not in low or low.index("job") == len(low) - 1:
+            return None
+        last = parts[-1]
+        job_id = last.rsplit("_", 1)[1] if "_" in last else last
+        return f"workday:{wd.group(1)}:{job_id.lower()}"
+
     # Workable: apply.workable.com/<company>/j/<id>
     if host == "apply.workable.com":
         if len(parts) >= 3 and parts[1] == "j":
@@ -161,7 +179,8 @@ def split_title(raw_title: str, company_slug: str) -> tuple[str, str]:
     Falls back to the company slug from the URL.
     """
     t = re.sub(r"\s+", " ", raw_title or "").strip()
-    t = re.sub(r"\s*[|·–-]\s*(Ashby|Greenhouse|Lever|Workable)\s*$", "", t, flags=re.I)
+    t = re.sub(r"\s*[|·–-]\s*(Ashby|Greenhouse|Lever|Workable|Workday|Myworkdayjobs\.com|Myworkdayjobs)\s*$",
+               "", t, flags=re.I)
 
     if " @ " in t:
         role, company = t.rsplit(" @ ", 1)
