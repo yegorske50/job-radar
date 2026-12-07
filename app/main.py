@@ -42,7 +42,7 @@ class BuilderIn(BaseModel):
     sites: list[str] = []
     excludes: list[str] = []
     time_window: Window = "d"
-    combine_locations: bool = False
+    combine_locations: bool = True
 
 
 class PageIn(BaseModel):
@@ -114,7 +114,7 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         """Store the lists and replace the generated searches with fresh ones."""
         cfg = {k: builder.clean(cfg.get(k)) for k in ("roles", "locations", "sites", "excludes")} | {
             "time_window": cfg.get("time_window", "d"),
-            "combine_locations": bool(cfg.get("combine_locations", False))}
+            "combine_locations": bool(cfg.get("combine_locations", True))}
         queries = builder.generate(cfg)
         with conn_lock:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('builder', ?)",
@@ -132,7 +132,7 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         save_builder(dict(builder.DEFAULTS))   # first start: preload the default lists
     else:
         old = json.loads(saved["value"])
-        if all(old.get(k) == v for k, v in builder.OLD_DEFAULT_LISTS.items()):
+        if builder.is_previous_default(old):
             # Untouched old defaults: move to the new defaults, keep the time window.
             save_builder(dict(builder.DEFAULTS) | {"time_window": old.get("time_window", "d")})
         elif "combine_locations" not in old:

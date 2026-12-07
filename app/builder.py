@@ -13,7 +13,7 @@ from __future__ import annotations
 DEFAULTS: dict = {
     "roles": [
         "software engineer", "backend", "python", "data engineer", "machine learning",
-        "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM",
+        "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM engineer",
     ],
     "locations": [
         "india", "bengaluru", "bangalore", "hyderabad", "pune",
@@ -25,21 +25,33 @@ DEFAULTS: dict = {
         "jobs.smartrecruiters.com", "recruitee.com", "oraclecloud.com", "taleo.net",
         "successfactors.com",
     ],
-    "excludes": ["sales", "marketing", "counsel", "legal", "recruiter", "account executive"],
+    "excludes": ["counsel", "legal", "recruiter", "account executive"],
     "time_window": "d",
-    "combine_locations": False,
+    "combine_locations": True,
 }
 
 
-# The lists shipped before Dec 7 2026. A database still holding exactly these gets
-# the new defaults on startup; edited lists are left alone.
-OLD_DEFAULT_LISTS = {
-    "roles": ["software engineer", "backend", "python", "data engineer", "machine learning",
-              "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer"],
-    "locations": ["india", "bengaluru", "bangalore", "hyderabad", "pune"],
-    "sites": DEFAULTS["sites"],
-    "excludes": DEFAULTS["excludes"],
-}
+# Earlier built-in default lists. A database still holding exactly one of these
+# (never edited) moves to the current defaults on startup; edited lists are kept.
+_SITES = DEFAULTS["sites"]
+_OLD_EXCLUDES = ["sales", "marketing", "counsel", "legal", "recruiter", "account executive"]
+PREVIOUS_DEFAULT_LISTS = [
+    {   # until Dec 7 2026
+        "roles": ["software engineer", "backend", "python", "data engineer", "machine learning",
+                  "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer"],
+        "locations": ["india", "bengaluru", "bangalore", "hyderabad", "pune"],
+        "sites": _SITES, "excludes": _OLD_EXCLUDES,
+    },
+    {   # Dec 7 2026, first version
+        "roles": ["software engineer", "backend", "python", "data engineer", "machine learning",
+                  "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM"],
+        "locations": DEFAULTS["locations"], "sites": _SITES, "excludes": _OLD_EXCLUDES,
+    },
+]
+
+
+def is_previous_default(cfg: dict) -> bool:
+    return any(all(cfg.get(k) == v for k, v in old.items()) for old in PREVIOUS_DEFAULT_LISTS)
 
 
 def clean(values) -> list[str]:

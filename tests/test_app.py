@@ -73,7 +73,10 @@ def test_title_parsing():
 def test_builder_preloads_searches_on_first_start(tmp_path):
     client = TestClient(create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=FakeProvider({})))
     searches = client.get("/api/searches").json()
-    assert len(searches) == 891 and all(x["source"] == "builder" for x in searches)
+    assert len(searches) == 99 and all(x["source"] == "builder" for x in searches)
+    assert searches[0]["query"] == ('software engineer (india OR bengaluru OR bangalore OR hyderabad OR pune '
+                                    'OR Mumbai OR Gurugram OR Gurgaon OR Delhi) -counsel -legal -recruiter '
+                                    '-"account executive" site:greenhouse.io')
     assert all(x["time_window"] == "d" for x in searches)
     sites = {q["query"].split("site:")[1].split()[0] for q in searches}
     assert {"greenhouse.io", "jobs.ashbyhq.com", "myworkdayjobs.com", "taleo.net"} <= sites
@@ -444,17 +447,20 @@ def test_builder_combined_locations_and_empty_lists():
 def test_old_default_lists_upgrade_but_edited_lists_stay(tmp_path):
     import json, sqlite3
     from app import builder
+    count = [0]
+
     def start_with(saved):
-        path = tmp_path / f"{len(saved['roles'])}.db"
+        count[0] += 1
+        path = tmp_path / f"db{count[0]}.db"
         c = TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=FakeProvider({})))
         con = sqlite3.connect(path)
         con.execute("UPDATE settings SET value=? WHERE key='builder'", (json.dumps(saved),)); con.commit(); con.close()
         return TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=FakeProvider({}))).get("/api/builder").json()
-    old = dict(builder.OLD_DEFAULT_LISTS, time_window="w")
-    up = start_with(old)
-    assert "GTM" in up["roles"] and "Delhi" in up["locations"] and up["time_window"] == "w"
-    assert len(up["queries"]) == 891
-    mine = dict(builder.OLD_DEFAULT_LISTS, roles=["python"], time_window="d")
+    for prev in builder.PREVIOUS_DEFAULT_LISTS:
+        up = start_with(dict(prev, time_window="w"))
+        assert "GTM engineer" in up["roles"] and "sales" not in up["excludes"]
+        assert up["combine_locations"] is True and up["time_window"] == "w" and len(up["queries"]) == 99
+    mine = dict(builder.PREVIOUS_DEFAULT_LISTS[0], roles=["python"], combine_locations=False, time_window="d")
     kept = start_with(mine)
     assert kept["roles"] == ["python"] and kept["queries"][0].startswith("python india -sales")
 
@@ -464,7 +470,7 @@ def test_builder_save_replaces_generated_but_keeps_typed_searches(tmp_path):
     r = client.put("/api/builder", json={"roles": ["python", " python ", ""], "locations": ["pune"],
                                          "sites": ["jobs.lever.co"], "excludes": [], "time_window": "w"}).json()
     assert r["roles"] == ["python"] and r["queries"] == ["python pune site:jobs.lever.co"]
-    assert client.get("/api/builder/defaults").json()["roles"][-1] == "GTM"
+    assert client.get("/api/builder/defaults").json()["roles"][-1] == "GTM engineer"
     s = client.get("/api/searches").json()
     assert sorted((x["source"], x["query"], x["time_window"]) for x in s) == [
         ("builder", "python pune site:jobs.lever.co", "w"), ("manual", DEFAULT_Q, "d")]
