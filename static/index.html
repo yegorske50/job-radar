@@ -42,7 +42,7 @@
   .run { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
   #runBtn { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600;
             padding: 10px 22px; font-size: 15px; }
-  #summary { color: var(--muted); font-size: 14px; flex-basis: 100%; }
+  #summary { color: var(--muted); font-size: 14px; flex-basis: 100%; white-space: pre-line; }
   .force { font-size: 13px; color: var(--muted); display: flex; gap: 6px; align-items: center; cursor: pointer; }
   .errors { color: var(--bad); font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
   .tabs { display: flex; gap: 4px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
@@ -260,9 +260,12 @@ function showSummary(r) {
   if (r.searches_total !== undefined) parts.push(`${r.searches_run} of ${r.searches_total} searches`);
   else if (r.searches_run !== undefined) parts.push(`${r.searches_run} searches`);
   if (r.pages !== undefined) parts.push(`${r.pages} Google pages`);
+  if (r.skipped_recent) parts.push(`${r.skipped_recent} skipped (already ran in the last few hours)`);
   parts.push(`${r.raw_results} raw results`, `${r.unique_jobs} unique jobs`, `${r.new_jobs} new`,
              `${r.hidden_already_marked} hidden (already marked)`, `${r.skipped_not_a_job} skipped (not a single job)`);
-  $("summary").textContent = parts.join(" · ");
+  const bySite = Object.entries(r.jobs_by_site || {}).sort((a, b) => b[1] - a[1])
+    .map(([site, n]) => `${site} ${n}`).join(", ");
+  $("summary").textContent = parts.join(" · ") + (bySite ? `\nJobs found per site: ${bySite}` : "");
   if (r.errors && r.errors.length) showError("Problems during the run:\n" + r.errors.join("\n"));
   view = "latest"; renderTabs(); renderJobs(r.jobs);
 }
@@ -303,6 +306,8 @@ async function runInBrowser() {
   }
   const before = await api("/api/runs/current");
   const lastId = before.last_run ? before.last_run.id : 0;
+  if ($("force").checked) await api("/api/runs/full-next", { method: "POST" });
+  $("force").checked = false;
   window.postMessage({ type: "JOBRADAR_RUN" }, "*");
   setRunning(true);
   $("summary").textContent = "Starting…";
@@ -420,7 +425,10 @@ function renderJobs(jobs) {
     p.textContent = { demo: "demo data: no real searches", browser: "search: your Chrome (free)",
                       serper: "search: serper.dev (credits)" }[cfg.provider] || "search: " + cfg.provider;
     if (cfg.provider === "demo") p.classList.add("demo");
-    if (cfg.provider !== "serper") $("force").parentElement.style.display = "none";
+    if (cfg.provider === "browser") {
+      $("force").parentElement.lastChild.textContent = " Force full re-run";
+      $("force").parentElement.title = "Run every search, including ones that already finished in the last 12 hours.";
+    } else if (cfg.provider !== "serper") $("force").parentElement.style.display = "none";
     $("newWindow").replaceChildren(...windowSelect("d").children);
     $("newWindow").value = "d";
     $("bWindow").replaceChildren(...windowSelect("d").children);

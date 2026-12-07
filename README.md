@@ -34,6 +34,8 @@ You need Python 3.10 or newer (`python --version`).
 4. Open http://localhost:8000 in that same profile and press **Run all searches**. A Google tab opens in the background; leave Chrome open until the run finishes. Progress shows on the page, and **Stop** ends the run after the current page.
 5. **If Google shows "unusual traffic" / a CAPTCHA**, the run pauses, the Google tab comes to the front, and it waits up to 10 minutes for you to solve it, then continues by itself. The extension never solves or skips these checks.
 
+**Order and resuming.** Searches run in rotation across sites (Greenhouse, Lever, Workday, …), so a run cut short still covers every site. If a run stops early (Stop, a closed tab, or a Google check left unsolved for 10 minutes), the next Run skips searches that already finished in the last `RESUME_HOURS` (default 12) and does the rest. Tick **Force full re-run** to run everything again. The summary shows how many jobs each site produced.
+
 After `git pull`, if files in `extension/` changed, press the reload icon on the extension's card in `chrome://extensions`.
 
 **Speed:** about 10 seconds per Google page. The page shows an estimate under the builder: the 117 default searches take about 20 minutes; with locations not combined (1,053) about 3 hours. Hundreds of searches in a row also make Google's "unusual traffic" check much more likely.

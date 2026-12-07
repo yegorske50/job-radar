@@ -80,7 +80,7 @@ def load_settings() -> dict:
                 settings[k.strip()] = v.strip().strip('"').strip("'")
     for k in ("SEARCH_PROVIDER", "SERPER_API_KEY", "SERPER_COUNTRY",
               "MAX_PAGES_PER_SEARCH", "JOB_RADAR_DB", "CACHE_MINUTES",
-              "BROWSER_DELAY_MIN", "BROWSER_DELAY_MAX"):
+              "BROWSER_DELAY_MIN", "BROWSER_DELAY_MAX", "RESUME_HOURS"):
         if os.environ.get(k):
             settings[k] = os.environ[k]
     return settings
@@ -104,6 +104,8 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
     provider_name = settings.get("SEARCH_PROVIDER", "demo").lower()
     # A browser-extension run in progress (the extension drives it page by page).
     browser_run: dict = {}
+    next_run_full = {"v": False}     # set by the page's "Force full re-run" before Run
+    resume_hours = float(settings.get("RESUME_HOURS", "12"))
 
     # ---------- search builder ----------
     def get_builder() -> dict:
@@ -343,8 +345,15 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
                       SUM(j.first_run_id = ?) AS new_jobs
                FROM jobs j WHERE j.key IN (SELECT job_key FROM matches WHERE run_id = ?)""",
             (run_id, run_id)).fetchone()
+        sites: dict[str, int] = {}
+        for row in conn.execute(
+                """SELECT s.query, COUNT(DISTINCT m.job_key) AS n FROM matches m
+                   JOIN searches s ON s.id = m.search_id WHERE m.run_id = ? GROUP BY s.id""", (run_id,)):
+            site = site_of(row["query"]) or "other"
+            sites[site] = sites.get(site, 0) + row["n"]
         return {
             "run_id": run_id,
+            "jobs_by_site": sites,
             "unique_jobs": counts["unique_jobs"] or 0,
             "shown": counts["shown"] or 0,
             "hidden_already_marked": counts["hidden_marked"] or 0,
@@ -412,23 +421,66 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
     def stale() -> bool:
         return bool(browser_run) and time.time() - browser_run["touched"] > STALE_SECONDS
 
+    def site_of(query: str) -> str:
+        for word in query.split():
+            if word.lower().startswith("site:"):
+                return word[5:].lower()
+        return ""
+
+    def interleave(searches: list[dict]) -> list[dict]:
+        """Typed searches first, then the generated ones in rotation across sites
+        (greenhouse, lever, workday, ..., greenhouse, lever, ...), so a run cut short
+        by Google's human check still covers every site."""
+        manual = [s_ for s_ in searches if s_["source"] != "builder"]
+        by_site: dict[str, list[dict]] = {}
+        for s_ in searches:
+            if s_["source"] == "builder":
+                by_site.setdefault(site_of(s_["query"]), []).append(s_)
+        queues = list(by_site.values())
+        out = list(manual)
+        while any(queues):
+            for q in queues:
+                if q:
+                    out.append(q.pop(0))
+        return out
+
+    @app.post("/api/runs/full-next")
+    def full_next():
+        """The page calls this before Run when "Force full re-run" is ticked."""
+        next_run_full["v"] = True
+        return {"ok": True}
+
     @app.post("/api/runs/start")
     def start_browser_run():
         if browser_run and not stale():
             raise HTTPException(409, "A browser run is already in progress")
         browser_run.clear()
+        full, next_run_full["v"] = next_run_full["v"], False
         searches = [dict(r) for r in conn.execute(
-            "SELECT id, query, time_window FROM searches WHERE enabled=1 ORDER BY source DESC, id")]
+            "SELECT id, query, time_window, source FROM searches WHERE enabled=1 ORDER BY id")]
         if not searches:
             raise HTTPException(400, "No enabled searches. Add or enable one first.")
+        skipped_recent = 0
+        if not full and resume_hours > 0:
+            since = (datetime.now(timezone.utc) - timedelta(hours=resume_hours)).isoformat(timespec="seconds")
+            recent = {r[0] for r in conn.execute(
+                "SELECT DISTINCT search_id FROM search_done WHERE done_at >= ?", (since,))}
+            skipped_recent = sum(s_["id"] in recent for s_ in searches)
+            searches = [s_ for s_ in searches if s_["id"] not in recent]
+            if not searches:
+                raise HTTPException(400, f"Every search already finished in the last {resume_hours:g} hours. "
+                                         "Tick \"Force full re-run\" to run them all again.")
+        searches = interleave(searches)
         with conn_lock:
             run_id = conn.execute("INSERT INTO runs (started_at) VALUES (?)", (db.now(),)).lastrowid
             conn.commit()
         browser_run.update(run_id=run_id, total=len(searches), done=0, pages=0, raw=0,
-                           skipped=0, message="Starting", touched=time.time())
+                           skipped=0, skipped_recent=skipped_recent, message="Starting",
+                           touched=time.time())
         for s_ in searches:
             s_["tbs"] = "" if s_["time_window"] == "any" else f"qdr:{s_['time_window']}"
-        return {"run_id": run_id, "searches": searches,
+            del s_["source"]
+        return {"run_id": run_id, "searches": searches, "skipped_recent": skipped_recent,
                 "max_pages": int(settings.get("MAX_PAGES_PER_SEARCH", "5")),
                 "delay_min": float(settings.get("BROWSER_DELAY_MIN", "6")),
                 "delay_max": float(settings.get("BROWSER_DELAY_MAX", "14"))}
@@ -446,6 +498,10 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         browser_run["pages"] += 1
         if body.last:
             browser_run["done"] += 1
+            with conn_lock:
+                conn.execute("INSERT OR IGNORE INTO search_done VALUES (?,?,?)",
+                             (body.search_id, run_id, db.now()))
+                conn.commit()
         return {"ok": True}
 
     @app.post("/api/runs/{run_id}/status")
@@ -467,7 +523,8 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
         browser_run.clear()
         return summary(run_id, errors) | {
             "searches_run": info["done"], "searches_total": info["total"], "pages": info["pages"],
-            "raw_results": info["raw"], "skipped_not_a_job": info["skipped"]}
+            "raw_results": info["raw"], "skipped_not_a_job": info["skipped"],
+            "skipped_recent": info["skipped_recent"]}
 
     @app.get("/api/runs/current")
     def current_run():

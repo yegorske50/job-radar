@@ -506,6 +506,8 @@ def test_browser_run_full_flow(tmp_path):
     assert client.get(f"/api/runs/{rid}/summary").json()["shown"] == 2
     # Marks hold for browser runs too.
     client.post("/api/jobs/status", json={"key": out["jobs"][0]["key"], "status": "rejected"})
+    assert client.post("/api/runs/start").status_code == 400    # already finished recently
+    client.post("/api/runs/full-next")
     rid2 = client.post("/api/runs/start").json()["run_id"]
     client.post(f"/api/runs/{rid2}/page", json={"search_id": sid, "last": True, "results": [
         res(ZAP), res("https://jobs.ashbyhq.com/acme/1111")]})
@@ -530,3 +532,44 @@ def test_stale_browser_run_can_be_replaced(tmp_path, monkeypatch):
     monkeypatch.setattr(m.time, "time", lambda: real() + 600)   # extension died 10 min ago
     assert client.get("/api/runs/current").json()["active"] is False
     assert client.post("/api/runs/start").status_code == 200
+
+
+def test_browser_plan_interleaves_sites_and_resumes(tmp_path):
+    app = create_app({"JOB_RADAR_DB": str(tmp_path / "t.db"), "SEARCH_PROVIDER": "browser"},
+                     provider=FakeProvider({}))
+    client = TestClient(app)
+    client.put("/api/builder", json={"roles": ["python", "backend"], "locations": ["pune"],
+                                     "sites": ["greenhouse.io", "jobs.lever.co", "myworkdayjobs.com"],
+                                     "excludes": []})
+    client.post("/api/searches", json={"query": "typed one site:x.io"})
+    plan = client.post("/api/runs/start").json()
+    order = [s["query"] for s in plan["searches"]]
+    assert order[0] == "typed one site:x.io"                      # typed searches first
+    assert [q.split("site:")[1] for q in order[1:]] == [
+        "greenhouse.io", "jobs.lever.co", "myworkdayjobs.com"] * 2  # sites in rotation
+    rid = plan["run_id"]
+    # Two searches finish, then Google blocks the run and it stops.
+    for s in plan["searches"][:2]:
+        client.post(f"/api/runs/{rid}/page", json={"search_id": s["id"], "last": True, "results": []})
+    client.post(f"/api/runs/{rid}/page", json={"search_id": plan["searches"][2]["id"], "results": []})
+    out = client.post(f"/api/runs/{rid}/finish", json={"stopped": True}).json()
+    assert out["searches_run"] == 2 and out["searches_total"] == 7
+    # Next run resumes: only the 5 unfinished searches.
+    plan2 = client.post("/api/runs/start").json()
+    assert plan2["skipped_recent"] == 2 and len(plan2["searches"]) == 5
+    assert {q["query"].split("site:")[1] for q in plan2["searches"][:3]} == {
+        "greenhouse.io", "jobs.lever.co", "myworkdayjobs.com"}        # still rotating sites
+    client.post(f"/api/runs/{plan2['run_id']}/finish", json={})
+    client.post("/api/runs/full-next")                          # Force full re-run
+    plan3 = client.post("/api/runs/start").json()
+    assert len(plan3["searches"]) == 7 and plan3["skipped_recent"] == 0
+
+
+def test_summary_counts_jobs_per_site(tmp_path):
+    client = browser_client(tmp_path)
+    plan = client.post("/api/runs/start").json()
+    sid, rid = plan["searches"][0]["id"], plan["run_id"]
+    client.post(f"/api/runs/{rid}/page", json={"search_id": sid, "last": True, "results": [
+        res(ZAP), res("https://jobs.ashbyhq.com/acme/1111")]})
+    out = client.post(f"/api/runs/{rid}/finish", json={}).json()
+    assert out["jobs_by_site"] == {"jobs.ashbyhq.com": 2}

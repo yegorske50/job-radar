@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS fetches (       -- raw results per search call, reuse
     results     TEXT NOT NULL               -- JSON list
 );
 CREATE INDEX IF NOT EXISTS idx_fetches_lookup ON fetches(query, time_window, signature, fetched_at);
+CREATE TABLE IF NOT EXISTS search_done (     -- a search ran to its last page in a run
+    search_id INTEGER NOT NULL,
+    run_id    INTEGER NOT NULL,
+    done_at   TEXT NOT NULL,
+    PRIMARY KEY (search_id, run_id)
+);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
 CREATE INDEX IF NOT EXISTS idx_matches_run ON matches(run_id);
 """
