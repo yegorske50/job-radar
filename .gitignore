@@ -1,5 +1,6 @@
 .env
-jobs.db*
+jobs.db-shm
+jobs.db-wal
 .venv/
 __pycache__/
 .pytest_cache/
