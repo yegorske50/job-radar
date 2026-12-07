@@ -1,19 +1,24 @@
 """Search builder: turns short lists (roles, locations, sites, words to exclude)
-into Google searches, so nobody types searches one by one.
+into Google searches, written the same way as a typed search:
 
-Searches are grouped with OR, one per site:
-    ("software engineer" OR backend OR python) (india OR bengaluru) site:greenhouse.io -sales
-That keeps a run to roughly one search per site instead of roles x locations x sites.
-Google reads at most 32 words of a query, so a group that would be longer is split
-into several searches (the roles are divided between them)."""
+    software engineer india -sales -marketing -"account executive" site:greenhouse.io
+
+By default every role x location x site gets its own search. With
+combine_locations on, all locations go into one search per role and site:
+
+    software engineer (india OR bengaluru OR pune) -sales site:greenhouse.io
+"""
 from __future__ import annotations
 
 DEFAULTS: dict = {
     "roles": [
         "software engineer", "backend", "python", "data engineer", "machine learning",
-        "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer",
+        "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer", "GTM",
     ],
-    "locations": ["india", "bengaluru", "bangalore", "hyderabad", "pune"],
+    "locations": [
+        "india", "bengaluru", "bangalore", "hyderabad", "pune",
+        "Mumbai", "Gurugram", "Gurgaon", "Delhi",
+    ],
     # From the Hidden Job Board Playbook list of hiring systems.
     "sites": [
         "greenhouse.io", "jobs.lever.co", "myworkdayjobs.com", "jobs.ashbyhq.com",
@@ -22,23 +27,19 @@ DEFAULTS: dict = {
     ],
     "excludes": ["sales", "marketing", "counsel", "legal", "recruiter", "account executive"],
     "time_window": "d",
+    "combine_locations": False,
 }
 
-MAX_WORDS = 32
 
-
-def _term(text: str) -> str:
-    text = text.strip()
-    return f'"{text}"' if " " in text else text
-
-
-def _words(text: str) -> int:
-    return len(text.replace('"', " ").split())
-
-
-def _group(items: list[str]) -> str:
-    terms = [_term(i) for i in items]
-    return terms[0] if len(terms) == 1 else "(" + " OR ".join(terms) + ")"
+# The lists shipped before Dec 7 2026. A database still holding exactly these gets
+# the new defaults on startup; edited lists are left alone.
+OLD_DEFAULT_LISTS = {
+    "roles": ["software engineer", "backend", "python", "data engineer", "machine learning",
+              "MLOps", "AI engineer", "devops", "platform engineer", "cloud engineer"],
+    "locations": ["india", "bengaluru", "bangalore", "hyderabad", "pune"],
+    "sites": DEFAULTS["sites"],
+    "excludes": DEFAULTS["excludes"],
+}
 
 
 def clean(values) -> list[str]:
@@ -52,34 +53,31 @@ def clean(values) -> list[str]:
     return out
 
 
+def _exclude(word: str) -> str:
+    # A multi-word exclusion must be quoted: -account executive would only drop "account".
+    return f'-"{word}"' if " " in word else f"-{word}"
+
+
+def _location_group(locations: list[str]) -> str:
+    return locations[0] if len(locations) == 1 else "(" + " OR ".join(locations) + ")"
+
+
 def generate(cfg: dict) -> list[str]:
-    roles, locations = clean(cfg.get("roles")), clean(cfg.get("locations"))
-    sites, excludes = clean(cfg.get("sites")), clean(cfg.get("excludes"))
+    roles = clean(cfg.get("roles")) or [""]
+    locations = clean(cfg.get("locations"))
+    sites = clean(cfg.get("sites"))
+    excludes = " ".join(_exclude(e) for e in clean(cfg.get("excludes")))
     if not sites:
         return []
-    tail_excl = " ".join("-" + _term(e) for e in excludes)
-    queries: list[str] = []
+    if cfg.get("combine_locations") and locations:
+        location_terms = [_location_group(locations)]
+    else:
+        location_terms = locations or [""]
 
-    def build(role_chunk: list[str], site: str) -> str:
-        parts = []
-        if role_chunk:
-            parts.append(_group(role_chunk))
-        if locations:
-            parts.append(_group(locations))
-        parts.append(f"site:{site}")
-        if tail_excl:
-            parts.append(tail_excl)
-        return " ".join(parts)
-
-    def split(role_chunk: list[str], site: str) -> None:
-        q = build(role_chunk, site)
-        if _words(q) <= MAX_WORDS or len(role_chunk) <= 1:
-            queries.append(q)
-            return
-        mid = len(role_chunk) // 2
-        split(role_chunk[:mid], site)
-        split(role_chunk[mid:], site)
-
+    queries = []
     for site in sites:
-        split(roles, site)
+        for role in roles:
+            for loc in location_terms:
+                parts = [role, loc, excludes, f"site:{site}"]
+                queries.append(" ".join(p for p in parts if p))
     return queries

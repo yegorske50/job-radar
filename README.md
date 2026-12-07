@@ -4,7 +4,7 @@ A small local website that runs your saved job searches. It stores every result 
 
 ## What it does
 
-- **Search builder.** Four lists you edit on the page (roles, locations, sites, words to exclude) are turned into grouped Google searches, one or two per site, e.g. `("data engineer" OR python OR MLOps) (india OR bengaluru OR pune) site:greenhouse.io -sales`. It comes preloaded with roles, Indian cities and the 9 hiring systems from the Hidden Job Board Playbook (18 searches). Edit the lists and press **Save lists**; typed **Extra searches** still work for anything else.
+- **Search builder.** Four lists you edit on the page (roles, locations, sites, words to exclude). Every role × location × site becomes its own search, written like a typed one: `software engineer india -sales -marketing -"account executive" site:greenhouse.io`. Preloaded with 11 roles, 9 Indian city names and the 9 hiring systems from the Hidden Job Board Playbook (891 searches). Tick **Combine locations into one search** to join the locations with OR instead (99 searches). **Reset to defaults** reloads the built-in lists. Typed **Extra searches** still work for anything else.
 - **Free searching in your own Chrome.** With `SEARCH_PROVIDER=browser`, pressing Run hands the searches to the Job Radar Collector extension, which opens each Google results page in a background tab at a human pace and sends the results to the app. No API, no credits, real job links.
 
 - **Saved searches.** Each one is a query plus a time window, e.g. `engineer india site:jobs.ashbyhq.com` with *Past 24 hours*. The first start adds that search for you. Add, edit, switch off or delete searches on the page.
@@ -36,7 +36,7 @@ You need Python 3.10 or newer (`python --version`).
 
 After `git pull`, if files in `extension/` changed, press the reload icon on the extension's card in `chrome://extensions`.
 
-**Speed:** about 10 seconds per Google page, so the 18 default searches take roughly 5–10 minutes. More roles mostly add searches per site; more sites add searches directly.
+**Speed:** about 10 seconds per Google page. The page shows an estimate under the builder: the 891 default searches take about 2.5 hours, 99 combined searches about 17 minutes. Hundreds of searches in a row also make Google's "unusual traffic" check much more likely.
 
 ## Try it with demo data first
 

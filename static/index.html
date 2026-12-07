@@ -94,8 +94,8 @@
 
   <section>
     <h2>Search builder</h2>
-    <p class="hint">One item per line. Every role, location and site is combined into grouped
-      Google searches (one or two per site), so you never type searches by hand.</p>
+    <p class="hint">One item per line. Every role × location × site becomes its own search, written like a
+      typed one: <code>software engineer india -sales … site:greenhouse.io</code>.</p>
     <div class="lists">
       <label>Roles<textarea id="bRoles"></textarea></label>
       <label>Locations<textarea id="bLocations"></textarea></label>
@@ -104,7 +104,10 @@
     </div>
     <div class="builder-foot">
       <select id="bWindow"></select>
+      <label class="force" title="One search per role and site, with all locations joined by OR. Far fewer searches.">
+        <input type="checkbox" id="bCombine"> Combine locations into one search</label>
       <button id="bSave">Save lists</button>
+      <button id="bReset" title="Replace the four lists with the built-in defaults (not saved until you press Save lists)">Reset to defaults</button>
       <span class="hint" id="bInfo"></span>
     </div>
     <details><summary id="bCount">Generated searches</summary><ol id="bQueries"></ol></details>
@@ -220,20 +223,32 @@ const lines = (id) => $(id).value.split("\n").map((x) => x.trim()).filter(Boolea
 function showBuilder(b) {
   for (const [k, id] of Object.entries(LISTS)) $(id).value = (b[k] || []).join("\n");
   $("bWindow").value = b.time_window || "d";
-  $("bCount").textContent = `${b.queries.length} generated searches (click to see them)`;
-  $("bQueries").replaceChildren(...b.queries.map((q) => el("li", {}, q)));
+  $("bCombine").checked = !!b.combine_locations;
+  if (b.queries) {
+    // ~10 s per Google page in browser mode; most narrow searches are one page.
+    const mins = Math.round(b.queries.length * 10 / 60);
+    $("bCount").textContent = `${b.queries.length} generated searches · about ${mins >= 60 ?
+      (mins / 60).toFixed(1) + " hours" : mins + " min"} per run in Chrome (click to see them)`;
+  }
+  if (b.queries) $("bQueries").replaceChildren(...b.queries.map((q) => el("li", {}, q)));
 }
 
 async function loadBuilder() { showBuilder(await api("/api/builder")); }
 
 $("bSave").addEventListener("click", async () => {
-  const body = { time_window: $("bWindow").value };
+  const body = { time_window: $("bWindow").value, combine_locations: $("bCombine").checked };
   for (const [k, id] of Object.entries(LISTS)) body[k] = lines(id);
   try {
     const b = await api("/api/builder", { method: "PUT", body: JSON.stringify(body) });
     showBuilder(b);
     $("bInfo").textContent = `Saved. ${b.queries.length} searches will run.`;
   } catch (e) { showError("Could not save lists: " + e.message); }
+});
+
+$("bReset").addEventListener("click", async () => {
+  const d = await api("/api/builder/defaults");
+  showBuilder({ ...d, queries: null });
+  $("bInfo").textContent = "Defaults loaded. Press Save lists to use them.";
 });
 
 // ---------- browser-extension runs ----------

@@ -42,6 +42,7 @@ class BuilderIn(BaseModel):
     sites: list[str] = []
     excludes: list[str] = []
     time_window: Window = "d"
+    combine_locations: bool = False
 
 
 class PageIn(BaseModel):
@@ -112,7 +113,8 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
     def save_builder(cfg: dict) -> list[str]:
         """Store the lists and replace the generated searches with fresh ones."""
         cfg = {k: builder.clean(cfg.get(k)) for k in ("roles", "locations", "sites", "excludes")} | {
-            "time_window": cfg.get("time_window", "d")}
+            "time_window": cfg.get("time_window", "d"),
+            "combine_locations": bool(cfg.get("combine_locations", False))}
         queries = builder.generate(cfg)
         with conn_lock:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('builder', ?)",
@@ -125,8 +127,16 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
             conn.commit()
         return queries
 
-    if conn.execute("SELECT 1 FROM settings WHERE key='builder'").fetchone() is None:
+    saved = conn.execute("SELECT value FROM settings WHERE key='builder'").fetchone()
+    if saved is None:
         save_builder(dict(builder.DEFAULTS))   # first start: preload the default lists
+    else:
+        old = json.loads(saved["value"])
+        if all(old.get(k) == v for k, v in builder.OLD_DEFAULT_LISTS.items()):
+            # Untouched old defaults: move to the new defaults, keep the time window.
+            save_builder(dict(builder.DEFAULTS) | {"time_window": old.get("time_window", "d")})
+        elif "combine_locations" not in old:
+            save_builder(old)                    # regenerate in the new format
 
     # ---------- helpers ----------
     def matched_by(keys: list[str], run_id: int | None = None) -> dict[str, list[str]]:
@@ -174,6 +184,10 @@ def create_app(settings: dict | None = None, provider=None) -> FastAPI:
     def read_builder():
         cfg = get_builder()
         return cfg | {"queries": builder.generate(cfg)}
+
+    @app.get("/api/builder/defaults")
+    def builder_defaults():
+        return dict(builder.DEFAULTS)
 
     @app.put("/api/builder")
     def write_builder(body: BuilderIn):

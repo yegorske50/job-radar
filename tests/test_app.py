@@ -73,7 +73,7 @@ def test_title_parsing():
 def test_builder_preloads_searches_on_first_start(tmp_path):
     client = TestClient(create_app({"JOB_RADAR_DB": str(tmp_path / "t.db")}, provider=FakeProvider({})))
     searches = client.get("/api/searches").json()
-    assert len(searches) == 18 and all(x["source"] == "builder" for x in searches)
+    assert len(searches) == 891 and all(x["source"] == "builder" for x in searches)
     assert all(x["time_window"] == "d" for x in searches)
     sites = {q["query"].split("site:")[1].split()[0] for q in searches}
     assert {"greenhouse.io", "jobs.ashbyhq.com", "myworkdayjobs.com", "taleo.net"} <= sites
@@ -423,16 +423,40 @@ def test_old_database_is_migrated(tmp_path):
 
 
 # ---------- search builder ----------
-def test_builder_groups_and_respects_32_word_limit():
-    from app.builder import generate, _words
-    qs = generate({"roles": ["python", "data engineer"], "locations": ["india", "pune"],
+def test_builder_one_search_per_role_location_site():
+    from app.builder import generate
+    qs = generate({"roles": ["software engineer", "python"], "locations": ["india", "pune"],
                    "sites": ["greenhouse.io", "jobs.lever.co"], "excludes": ["sales", "account executive"]})
-    assert qs == ['(python OR "data engineer") (india OR pune) site:greenhouse.io -sales -"account executive"',
-                  '(python OR "data engineer") (india OR pune) site:jobs.lever.co -sales -"account executive"']
-    many = generate({"roles": [f"role{i}" for i in range(40)], "locations": ["india"], "sites": ["x.com"]})
-    assert len(many) > 1 and all(_words(q) <= 32 for q in many)
-    assert sorted(t for q in many for t in q.split("(")[1].split(")")[0].split(" OR ")) == \
-        sorted(f"role{i}" for i in range(40))           # every role kept, none lost in splitting
+    assert len(qs) == 8
+    assert qs[0] == 'software engineer india -sales -"account executive" site:greenhouse.io'
+    assert qs[1] == 'software engineer pune -sales -"account executive" site:greenhouse.io'
+    assert qs[-1] == 'python pune -sales -"account executive" site:jobs.lever.co'
+
+
+def test_builder_combined_locations_and_empty_lists():
+    from app.builder import generate
+    assert generate({"roles": ["python"], "locations": ["india", "pune"], "sites": ["x.io"],
+                     "combine_locations": True}) == ["python (india OR pune) site:x.io"]
+    assert generate({"roles": [], "locations": [], "sites": ["x.io"], "excludes": ["sales"]}) == ["-sales site:x.io"]
+    assert generate({"roles": ["python"], "sites": []}) == []
+
+
+def test_old_default_lists_upgrade_but_edited_lists_stay(tmp_path):
+    import json, sqlite3
+    from app import builder
+    def start_with(saved):
+        path = tmp_path / f"{len(saved['roles'])}.db"
+        c = TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=FakeProvider({})))
+        con = sqlite3.connect(path)
+        con.execute("UPDATE settings SET value=? WHERE key='builder'", (json.dumps(saved),)); con.commit(); con.close()
+        return TestClient(create_app({"JOB_RADAR_DB": str(path)}, provider=FakeProvider({}))).get("/api/builder").json()
+    old = dict(builder.OLD_DEFAULT_LISTS, time_window="w")
+    up = start_with(old)
+    assert "GTM" in up["roles"] and "Delhi" in up["locations"] and up["time_window"] == "w"
+    assert len(up["queries"]) == 891
+    mine = dict(builder.OLD_DEFAULT_LISTS, roles=["python"], time_window="d")
+    kept = start_with(mine)
+    assert kept["roles"] == ["python"] and kept["queries"][0].startswith("python india -sales")
 
 
 def test_builder_save_replaces_generated_but_keeps_typed_searches(tmp_path):
@@ -440,6 +464,7 @@ def test_builder_save_replaces_generated_but_keeps_typed_searches(tmp_path):
     r = client.put("/api/builder", json={"roles": ["python", " python ", ""], "locations": ["pune"],
                                          "sites": ["jobs.lever.co"], "excludes": [], "time_window": "w"}).json()
     assert r["roles"] == ["python"] and r["queries"] == ["python pune site:jobs.lever.co"]
+    assert client.get("/api/builder/defaults").json()["roles"][-1] == "GTM"
     s = client.get("/api/searches").json()
     assert sorted((x["source"], x["query"], x["time_window"]) for x in s) == [
         ("builder", "python pune site:jobs.lever.co", "w"), ("manual", DEFAULT_Q, "d")]
